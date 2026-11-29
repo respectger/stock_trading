@@ -1,6 +1,8 @@
 @echo off
 rem 내 주식 MVP 실행 (더블클릭)
 chcp 65001 >nul
+rem 한글 Windows(cp949)에서도 파일을 UTF-8로 읽도록
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 where py >nul 2>nul && (set "PY=py -3") || (set "PY=python")
