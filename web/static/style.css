@@ -43,3 +43,29 @@ main { padding: 16px 16px calc(84px + env(safe-area-inset-bottom)); max-width: 7
   color: var(--muted); text-decoration: none; }
 .tabbar a .ico { font-size: 18px; }
 .tabbar a.active { color: var(--accent); font-weight: 600; }
+
+/* 1단계: 관심종목 */
+.up { color: var(--up); }
+.down { color: var(--down); }
+.warn { color: #b45309; }
+.sessions { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+.pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); background: var(--card); }
+.pill.on { color: var(--accent); border-color: var(--accent); }
+details.card summary { cursor: pointer; font-weight: 600; }
+.add-form { display: grid; gap: 8px; margin-top: 12px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.list { padding: 4px 16px; }
+.item { display: block; padding: 12px 0; border-bottom: 1px solid var(--line); color: inherit; text-decoration: none; }
+.item:last-child { border-bottom: none; }
+.item-main { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.item-main > div:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.price-col { display: grid; justify-items: end; white-space: nowrap; }
+.src { margin-top: 4px; overflow-wrap: anywhere; }
+.toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 4px 0 8px; }
+.small-btn { width: auto; padding: 8px 12px; font-size: 14px; }
+.inline-select { width: auto; padding: 6px 10px; }
+.back { display: inline-block; margin-bottom: 12px; color: var(--accent); text-decoration: none; }
+.big { font-size: 28px; font-weight: 700; margin: 6px 0; }
+.big span { font-size: 16px; margin-left: 8px; }
+.chart { width: 100%; height: auto; display: block; }
+button.danger { color: var(--error); border-color: var(--error); }

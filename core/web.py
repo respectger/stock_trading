@@ -16,7 +16,7 @@ from core.store import Store
 
 STATIC_DIR = ROOT / "web" / "static"
 KST = ZoneInfo("Asia/Seoul")
-VERSION = "0.0.1"
+VERSION = "0.1.0"
 
 # 로그인 없이 열 수 있는 API
 PUBLIC_API = {"/api/health", "/api/login", "/api/logout", "/api/session"}
@@ -26,7 +26,8 @@ class LoginBody(BaseModel):
     pin: str
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(settings: Settings, extensions=()) -> FastAPI:
+    """extensions: 도메인 모듈의 register(app) 함수들. 공통 틀은 도메인을 모른다."""
     if not settings.pin_ok:
         raise RuntimeError(".env 의 APP_PIN 을 4자리 이상으로 설정하세요.")
 
@@ -89,6 +90,9 @@ def create_app(settings: Settings) -> FastAPI:
             "refresh_minutes": saved.get("refresh_minutes", 3),
             "mock_capital_krw": saved.get("mock_capital_krw", 10_000_000),
         }
+
+    for register in extensions:
+        register(app)
 
     # 화면 파일 (index.html, js, css, PWA 파일)
     @app.get("/")
