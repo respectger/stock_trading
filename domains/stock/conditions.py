@@ -49,12 +49,31 @@ def validate(rule_type: str, value: float | None, n: int | None) -> tuple[float 
     return value, n
 
 
+MAX_GROUP = 4
+
+
+def validate_group(conds: list[dict]) -> list[dict]:
+    """여러 조건 묶음 (모두 맞아야 충족). 2~4개."""
+    if not isinstance(conds, list) or not 2 <= len(conds) <= MAX_GROUP:
+        raise ValueError(f"조건 묶음은 2~{MAX_GROUP}개로 만들어요.")
+    out = []
+    for c in conds:
+        t = (c or {}).get("type")
+        if t == "all":
+            raise ValueError("묶음 안에 묶음은 넣을 수 없어요.")
+        v, n = validate(t, c.get("value"), c.get("n"))
+        out.append({"type": t, "value": v, "n": n})
+    return out
+
+
 def fmt_price(v: float, currency: str) -> str:
     return f"{v:,.0f}원" if currency == "KRW" else f"${v:,.2f}"
 
 
 def describe(rule: dict, currency: str) -> str:
     """조건을 사람이 읽는 문장으로."""
+    if rule.get("conds"):
+        return " 그리고 ".join(describe(c, currency) for c in rule["conds"])
     t, v, n = rule["type"], rule.get("value"), rule.get("n")
     return {
         "price_above": lambda: f"현재가 ≥ {fmt_price(v, currency)}",
@@ -73,7 +92,19 @@ def evaluate(rule: dict, bars: list[dict], currency: str) -> dict:
     """마지막 봉(장중이면 오늘 진행 중인 봉) 기준으로 판정한다.
 
     돌려주는 값: {"status": "met"|"not_met"|"no_data", "detail": 문장, "bar_date": 날짜}
+    묶음(conds)은 모두 충족일 때만 충족. 하나라도 데이터 부족이면 데이터 부족.
     """
+    if rule.get("conds"):
+        subs = [evaluate(c, bars, currency) for c in rule["conds"]]
+        bar_date = subs[0].get("bar_date")
+        marks = {"met": "✓", "not_met": "✗", "no_data": "?"}
+        detail = " · ".join(f"{marks[r['status']]} {r['detail']}" for r in subs)
+        if any(r["status"] == "no_data" for r in subs):
+            status = "no_data"
+        else:
+            status = "met" if all(r["status"] == "met" for r in subs) else "not_met"
+        return {"status": status, "detail": detail, "bar_date": bar_date,
+                "met_count": sum(r["status"] == "met" for r in subs), "total": len(subs)}
     t, v, n = rule["type"], rule.get("value"), rule.get("n")
     if not bars:
         return {"status": "no_data", "detail": "가격 데이터가 없어요.", "bar_date": None}

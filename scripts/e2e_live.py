@@ -109,6 +109,12 @@ def run(s: requests.Session, pin: str) -> None:
 
     det = j(s.get(f"{BASE}/api/stocks/KR/005930"))
     check("상세 화면 차트 데이터", len(det.get("bars", [])) >= 100, f"봉 {len(det.get('bars', []))}개")
+    sw = (det.get("cards") or {}).get("swing") or {}
+    check("신호 카드 (실데이터: ATR 손절<진입<목표, R:R, 반증)",
+          bool(sw.get("ok")) and sw["stop"] < sw["entry"] < sw["target"] and sw["rr"] > 0 and bool(sw["falsify"])
+          and det["ma20"][-1] is not None,
+          (f"{sw['decision']} · 손절 {sw['stop']:,.0f} / 진입 {sw['entry']:,.0f} / 목표 {sw['target']:,.0f} "
+           f"({sw['target_basis']}) · R:R {sw['rr']:.2f} · ATR {sw['atr_pct']:.1f}%") if sw.get("ok") else str(sw)[:120])
 
     # ---- 2. 조건 신호 ----
     def add_rule(**kw):
