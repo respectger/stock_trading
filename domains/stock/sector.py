@@ -75,7 +75,7 @@ class SectorService:
             except Exception:
                 got = None
         if got and got.get("sector"):
-            src = got.get("source") or ("네이버 금융 업종" if market == "KR" else "yfinance 종목 정보")
+            src = got.get("source") or ("네이버 증권 업종" if market == "KR" else "yfinance 종목 정보")
             with self._lock:
                 cache = self.store.read("sector_cache", {}) or {}
                 cache[key] = {"sector": got["sector"], "industry": got.get("industry"), "source": src, "ts": time.time()}

@@ -315,14 +315,17 @@ def run(s: requests.Session, pin: str) -> None:
                 dbg = f" · KRX-DESC 행 {row_.head(1).to_dict('records')}"
             except Exception as exc:
                 dbg = f" · KRX-DESC 실패 {type(exc).__name__}: {str(exc)[:80]}"
-            try:
-                import requests as rq
-                rr = rq.get("https://finance.naver.com/item/main.naver", params={"code": t_}, timeout=8,
-                            headers={"User-Agent": "Mozilla/5.0"})
-                i_ = rr.content.find(b"upjong")
-                dbg += f" · 네이버 HTTP {rr.status_code}, upjong 주변 {rr.content[max(0, i_ - 80):i_ + 120]!r}"
-            except Exception as exc:
-                dbg += f" · 네이버 실패 {type(exc).__name__}"
+            import re as re_
+            import requests as rq
+            for u_ in (f"https://m.stock.naver.com/api/stock/{t_}/integration", f"https://m.stock.naver.com/api/stock/{t_}/basic",
+                       f"https://finance.naver.com/item/main.naver?code={t_}"):
+                try:
+                    rr = rq.get(u_, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+                    txt = rr.content.decode("utf-8", errors="replace")
+                    hits = sorted(set(re_.findall(r'.{0,40}(?:ndustry|pjong|ector|업종).{0,60}', txt)))[:6]
+                    dbg += f" · {u_.split('/')[-1][:20]} HTTP {rr.status_code} {hits}"
+                except Exception as exc:
+                    dbg += f" · {u_} 실패 {type(exc).__name__}"
         check(f"섹터 분류 {m_}:{t_}", bool(sec.get("sector")), f"{sec.get('sector')} ({sec.get('source')}){dbg}")
         check(f"지수 대비 상대강도 {m_}:{t_}", st_.get("rs60") is not None,
               f"60일 {st_.get('ret60', 0):+.1f}% vs {st_.get('index')} {st_.get('idx60', 0):+.1f}%")

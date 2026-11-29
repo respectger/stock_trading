@@ -56,6 +56,53 @@ def _text(v) -> str | None:
     return None if t.lower() in ("", "nan", "none", "-") else t
 
 
+_SECTOR_KEY = ("industryname", "industrycodename", "upjongname", "sectorname", "wicsname", "industrytypename")
+
+
+def _find_sector(obj, depth: int = 0) -> str | None:
+    """JSON 안에서 업종 이름 키를 찾는다 (응답 모양이 조금 바뀌어도 견디게)."""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and k.lower() in _SECTOR_KEY and v.strip():
+                return v.strip()
+        for v in obj.values():
+            hit = _find_sector(v, depth + 1)
+            if hit:
+                return hit
+    elif isinstance(obj, list):
+        for v in obj[:50]:
+            hit = _find_sector(v, depth + 1)
+            if hit:
+                return hit
+    return None
+
+
+def _naver_sector(ticker: str) -> dict | None:
+    """네이버 증권 업종 (모바일 종목 API → 종목 페이지 순서로 시도)."""
+    import re
+    import requests
+    h = {"User-Agent": "Mozilla/5.0"}
+    for path in ("integration", "basic"):
+        try:
+            r = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/{path}", timeout=8, headers=h)
+            if r.ok:
+                hit = _find_sector(r.json())
+                if hit:
+                    return {"sector": hit, "industry": None, "source": "네이버 증권 업종"}
+        except Exception:
+            pass
+    r = requests.get("https://finance.naver.com/item/main.naver", params={"code": ticker}, timeout=8, headers=h)
+    r.raise_for_status()
+    html = r.content.decode("utf-8", errors="replace")
+    m = re.search(r"type=upjong&(?:amp;)?no=(\d+)[^>]*>\s*([^<]+?)\s*<", html)
+    if m:
+        return {"sector": m.group(2).strip(), "industry": None, "source": "네이버 증권 업종"}
+    m = re.search(r'"(?:industryName|upjongName|industryCodeName)"\s*:\s*"([^"]+)"', html)
+    return {"sector": m.group(1), "industry": None, "source": "네이버 증권 업종"} if m else None
+
+
 def _frame_to_bars(df) -> list[Bar]:
     bars: list[Bar] = []
     if df is None or len(df) == 0:
@@ -199,22 +246,7 @@ class PublicProvider:
     def sector_one(ticker: str, market: str) -> dict | None:
         """한 종목 섹터. 국내: 네이버 금융 종목 페이지의 업종, 미국: yfinance 종목 정보."""
         if market == "KR":
-            import re
-            import requests
-            r = requests.get("https://finance.naver.com/item/main.naver", params={"code": ticker}, timeout=8,
-                             headers={"User-Agent": "Mozilla/5.0"})
-            r.raise_for_status()
-            raw = r.content
-            for enc in ("utf-8", "euc-kr", "cp949"):
-                try:
-                    html = raw.decode(enc)
-                    break
-                except UnicodeDecodeError:
-                    continue
-            else:
-                return None
-            m = re.search(r"type=upjong&(?:amp;)?no=(\d+)[^>]*>\s*([^<]+?)\s*<", html)
-            return {"sector": m.group(2).strip(), "industry": None, "source": "네이버 금융 업종"} if m else None
+            return _naver_sector(ticker)
         import yfinance as yf
         info = yf.Ticker(ticker).get_info() or {}
         if not info.get("sector"):
