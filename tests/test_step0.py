@@ -15,7 +15,7 @@ def client(tmp_path, monkeypatch):
     env = tmp_path / ".env"
     env.write_text('APP_PIN="2468"\nAPP_PORT=8123\n', encoding="utf-8")
     settings = load_settings(env_path=env, data_dir=tmp_path / "app")
-    return TestClient(create_app(settings, extensions=[lambda app: register(app, provider=object(), cache_dir=tmp_path / 'cache')]))
+    return TestClient(create_app(settings, extensions=[lambda app: register(app, provider=object(), cache_dir=tmp_path / 'cache', journal_dir=tmp_path / 'journal')]))
 
 
 def test_settings_from_env_file(tmp_path, monkeypatch):

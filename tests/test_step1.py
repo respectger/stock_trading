@@ -99,7 +99,7 @@ def setup(tmp_path, monkeypatch):
     env.write_text("APP_PIN=2468\n", encoding="utf-8")
     fake = FakeProvider()
     app = create_app(load_settings(env_path=env, data_dir=tmp_path / "app"),
-                     extensions=[lambda a: register(a, provider=fake, cache_dir=tmp_path / "cache")])
+                     extensions=[lambda a: register(a, provider=fake, cache_dir=tmp_path / "cache", journal_dir=tmp_path / "journal")])
     c = TestClient(app)
     assert c.post("/api/login", json={"pin": "2468"}).status_code == 200
     return c, fake

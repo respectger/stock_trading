@@ -45,3 +45,11 @@ class Store:
                 if os.path.exists(tmp):
                     os.remove(tmp)
                 raise
+
+    def append_jsonl(self, name: str, record: Any) -> None:
+        """한 줄에 하나씩 기록을 덧붙인다 (기록·감사 로그용, 지우거나 고치지 않음)."""
+        path = self.base_dir / f"{self._path(name).stem}.jsonl"
+        line = json.dumps(record, ensure_ascii=False)
+        with _lock:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
