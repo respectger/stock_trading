@@ -286,6 +286,16 @@ def run(s: requests.Session, pin: str) -> None:
     check("토스 키 없으면 보유 화면 안내", th.get("ok") is False and "키" in (th.get("error") or ""))
     wl2 = j(s.get(f"{BASE}/api/watchlist"))["items"]
     check("토스 없이 공개 시세 그대로", all(i.get("ok") and "price_source" not in i for i in wl2))
+    # ---- 모의 자동매매 (실제 시세로 전략 등록 게이트) ----
+    au = j(s.get(f"{BASE}/api/auto"))
+    check("자동매매 기본 꺼짐·모의", au["settings"]["enabled"] is False and au["mode"] == "mock")
+    ar = s.post(f"{BASE}/api/auto/strategies", json={"ticker": "005930", "market": "KR", "type": "ma_cross_up",
+                                                     "n": 20, "stop_pct": 5, "target_pct": 10, "max_days": 20})
+    gate_msg = ar.json().get("detail", "") if not ar.ok else ""
+    check("전략 등록 = 백테스트 게이트 적용", ar.ok or ("게이트" in gate_msg or "거래" in gate_msg),
+          (f"등록됨, 확인 구간 {ar.json()['backtest']['out_sample_return_pct']:+.1f}%" if ar.ok else gate_msg[:100]))
+    check("자동 모드 켜기는 PIN 필요", s.put(f"{BASE}/api/auto/enabled", json={"on": True, "pin": "0"}).status_code == 400)
+    check("꺼진 상태에서 실행 안 함", j(s.post(f"{BASE}/api/auto/run")).get("ran") is False)
     check("알림 키 준비", len(j(s.get(f"{BASE}/api/push/key")).get("public_key", "")) > 80)
     check("로그아웃", s.post(f"{BASE}/api/logout").ok and s.get(f"{BASE}/api/watchlist").status_code == 401)
 
@@ -304,7 +314,7 @@ def screenshots(pin: str) -> None:
         page.fill("input[type=password]", pin)
         page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
-        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief", "journal", "holdings"], 1):
+        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief", "journal", "holdings", "auto"], 1):
             page.goto(f"{BASE}/#{tab}")
             page.wait_for_timeout(2500)
             page.screenshot(path=str(OUT / f"{i}_{tab.replace('/', '_')}.png"), full_page=True)

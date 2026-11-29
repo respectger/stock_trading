@@ -382,6 +382,116 @@ const TABS = {
       await load();
     },
   },
+  auto: {
+    title: "자동매매 (모의)",
+    nav: "orders",
+    render: () => `
+      <div id="au-root"><a href="#orders" class="back">‹ 모의 주문</a>
+      <div class="card"><div class="rule-top"><h2>자동 모드</h2><span id="au-pill" class="pill">…</span></div>
+        <p class="muted small">켜 두면 앱이 켜져 있는 동안 1분마다 전략을 확인하고, 승인 없이 <b>모의 체결</b>까지 해요. 실제 주문은 나가지 않아요.</p>
+        <div id="au-warn"></div>
+        <div class="two"><input id="au-pin" type="password" inputmode="numeric" placeholder="켤 때 PIN">
+          <button id="au-toggle" class="small-btn">…</button></div>
+        <button id="au-run" class="secondary small-btn">지금 한 번 확인</button>
+        <p id="au-msg" class="error small" role="alert"></p></div>
+      <div class="card"><h2>실계좌 전 검증 게이트 (12절)</h2><div id="au-gate"></div></div>
+      <div class="card"><h2>보유 중 (자동)</h2><div id="au-open"></div></div>
+      <div class="card"><h2>전략</h2><div id="au-strats"></div>
+        <details><summary>전략 추가 (백테스트 통과해야 등록)</summary>
+        <form id="au-form" class="add-form">
+          <label class="field"><span>종목</span><select id="a-stock" required></select></label>
+          <label class="field"><span>조건</span><select id="a-type"></select></label>
+          <div class="two"><input id="a-value" type="number" step="any" inputmode="decimal" placeholder="값">
+            <input id="a-n" type="number" step="1" inputmode="numeric" placeholder="기간 N일"></div>
+          <div class="two">
+            <label class="field"><span>손절 (%)</span><input id="a-stop" type="number" min="0.1" max="50" step="any" value="5" inputmode="decimal"></label>
+            <label class="field"><span>목표 (%)</span><input id="a-target" type="number" min="0.1" max="200" step="any" value="10" inputmode="decimal"></label></div>
+          <label class="field"><span>최대 보유일</span><input id="a-days" type="number" min="1" max="250" step="1" value="20" inputmode="numeric"></label>
+          <p class="muted small">최근 5년 백테스트(슬리피지 0.1%, 설정 탭 수수료·세금)에서 검증 구간과 확인 구간 수익이 둘 다 플러스여야 등록돼요.
+            종목은 설정의 화이트리스트에도 있어야 주문돼요.</p>
+          <button type="submit" id="a-btn">백테스트하고 등록</button>
+          <p id="a-msg" class="error small" role="alert"></p>
+        </form></details></div>
+      <div class="card"><h2>기록</h2><div id="au-events"></div></div>
+      <details class="card"><summary>자동 모드 설정</summary>
+        <form id="au-set" class="add-form">
+          <label class="field"><span>자동 매수 하루 최대 (회)</span><input id="s-buys" type="number" min="1" max="20" step="1" inputmode="numeric"></label>
+          <label class="field"><span>진입 허용: 장 시작 후 (분)</span><input id="s-win" type="number" min="5" max="390" step="1" inputmode="numeric"></label>
+          <label class="field"><span>가격 이상치 기준 (전일 대비 %)</span><input id="s-gap" type="number" min="1" max="30" step="any" inputmode="decimal"></label>
+          <button type="submit" class="small-btn">저장</button><p id="s-msg" class="error small"></p>
+        </form></details>
+      <div class="card"><h2>규칙</h2><p class="muted small">
+        진입: 어제 종가에 조건이 새로 충족되면, 오늘 장 시작 후 허용 시간 안에 현재가로 모의 매수. 수량은 리스크 점검(계좌의 1%) 기준.<br>
+        청산: 손절가·목표가·최대 보유일 중 먼저 닿는 것. 청산은 하루 횟수 제한에 걸리지 않아요.<br>
+        멈춤: kill switch, 일일 손실 2%(신규 매수만), 월간 손실 6%·3회 연속 오류(자동 모드 꺼짐 + 알림), 가격 지연·이상치(그 주기 건너뜀).<br>
+        모의 기록이며 미래 수익을 보장하지 않아요. 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있어요.</p></div></div>`,
+    after: async () => {
+      const load = async () => {
+        try { renderAuto(await api("/api/auto")); }
+        catch (err) { $("#au-msg").textContent = err.message; }
+      };
+      $("#au-toggle").addEventListener("click", async () => {
+        const on = $("#au-toggle").dataset.on !== "1";
+        $("#au-msg").textContent = "";
+        try { renderAuto(await api("/api/auto/enabled", { method: "PUT", body: JSON.stringify({ on, pin: $("#au-pin").value }) })); $("#au-pin").value = ""; }
+        catch (err) { $("#au-msg").textContent = err.message; }
+      });
+      $("#au-run").addEventListener("click", async () => {
+        try {
+          const r = await api("/api/auto/run", { method: "POST" });
+          $("#au-msg").textContent = r.ran ? `확인했어요 (${r.results.map((x) => x.detail).join(" / ") || "전략 없음"})` : r.reason;
+          await load();
+        } catch (err) { $("#au-msg").textContent = err.message; }
+      });
+      $("#au-strats").addEventListener("click", async (e) => {
+        const b = e.target.closest("button[data-sid]");
+        if (!b) return;
+        try {
+          if (b.dataset.act === "del") await api(`/api/auto/strategies/${b.dataset.sid}`, { method: "DELETE" });
+          else await api(`/api/auto/strategies/${b.dataset.sid}`, { method: "PATCH", body: JSON.stringify({ enabled: b.dataset.act === "on" }) });
+          await load();
+        } catch (err) { alertInline(err.message); }
+      });
+      $("#au-set").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          renderAuto(await api("/api/auto/settings", { method: "PUT", body: JSON.stringify({
+            max_auto_buys_per_day: Number($("#s-buys").value), entry_window_min: Number($("#s-win").value), max_gap_pct: Number($("#s-gap").value) }) }));
+          $("#s-msg").textContent = "저장했어요.";
+        } catch (err) { $("#s-msg").textContent = err.message; }
+      });
+      let d;
+      try { d = await api("/api/signals"); } catch (err) { $("#a-msg").textContent = err.message; }
+      if (d) {
+        $("#a-stock").innerHTML = d.stocks.length
+          ? d.stocks.map((x) => `<option value="${x.market}/${esc(x.ticker)}">${esc(x.name)} (${esc(x.ticker)})</option>`).join("")
+          : `<option value="">관심종목을 먼저 추가하세요</option>`;
+        $("#a-type").innerHTML = Object.entries(d.types).map(([k, t]) => `<option value="${k}">${esc(t.label)}</option>`).join("");
+        const sync = () => {
+          const t = d.types[$("#a-type").value];
+          $("#a-value").classList.toggle("hidden", !t.value); $("#a-value").placeholder = t.value || "";
+          $("#a-n").classList.toggle("hidden", !t.n); if (t.n) $("#a-n").placeholder = `기간 N일 (기본 ${t.n[0]})`;
+        };
+        $("#a-type").addEventListener("change", sync);
+        $("#a-type").value = "ma_cross_up"; sync();
+        $("#au-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const [market, ticker] = $("#a-stock").value.split("/");
+          $("#a-btn").disabled = true; $("#a-msg").textContent = "백테스트 중… (몇 초 걸려요)";
+          try {
+            await api("/api/auto/strategies", { method: "POST", body: JSON.stringify({
+              ticker, market, type: $("#a-type").value, value: optNum("#a-value"), n: optNum("#a-n"),
+              stop_pct: Number($("#a-stop").value), target_pct: Number($("#a-target").value), max_days: Number($("#a-days").value), years: 5 }) });
+            $("#a-msg").textContent = "등록했어요.";
+            await load();
+          } catch (err) { $("#a-msg").textContent = err.message; }
+          $("#a-btn").disabled = false;
+        });
+      }
+      await load();
+      scheduleRefresh(1, load);
+    },
+  },
   backtest: {
     title: "조건 백테스트",
     nav: "signals",
@@ -508,6 +618,7 @@ const TABS = {
     title: "모의 주문",
     render: () => `
       <div class="mockbar">모의 주문 · 실제 주문은 나가지 않아요</div>
+      <a class="btnlink" href="#auto">자동매매 (모의) ›</a>
       <a class="btnlink" href="#journal">매매 일지 · 주간 복기 ›</a>
       <a class="btnlink" href="#holdings">내 실제 보유 (토스, 읽기 전용) ›</a>
       <div class="card" id="approve-card">
@@ -959,6 +1070,44 @@ function renderRequests(d) {
       </div>`;
   }).join("");
   $("#reqs").innerHTML = head + (rows || `<p class="muted small">요청이 없어요. 아래 모의 주문 입력에서 <b>승인 주문으로 요청</b>을 누르세요.</p>`);
+}
+
+// ---- 자동매매 (모의) 표시 ----
+const AUTO_ACT = { buy: "모의 매수", sell: "모의 매도", blocked: "차단", skip: "건너뜀", skip_entry: "진입 안 함", downgraded: "자동 중지" };
+function renderAuto(d) {
+  const s = d.settings, on = s.enabled;
+  $("#au-pill").textContent = on ? "켜짐" : "꺼짐";
+  $("#au-pill").className = `pill ${on ? "on" : "offpill"}`;
+  const t = $("#au-toggle");
+  t.dataset.on = on ? "1" : "0"; t.textContent = on ? "끄기" : "켜기";
+  $("#au-pin").classList.toggle("hidden", on);
+  const warns = [];
+  if (d.kill_switch) warns.push("kill switch가 켜져 있어 자동매매가 멈춰 있어요.");
+  if (s.downgraded) warns.push(`자동으로 꺼졌어요 (${esc(s.downgraded.at.slice(5, 16).replace("T", " "))}): ${esc(s.downgraded.reason)}`);
+  const missing = s.strategies.filter((x) => !d.whitelist.includes(`${x.market}:${x.ticker}`));
+  if (missing.length) warns.push(`화이트리스트에 없는 전략 종목: ${missing.map((x) => esc(x.name)).join(", ")} (설정 탭에서 추가해야 주문돼요)`);
+  $("#au-warn").innerHTML = warns.map((w) => `<p class="error small">${w}</p>`).join("");
+  $("#s-buys").value = s.max_auto_buys_per_day; $("#s-win").value = s.entry_window_min; $("#s-gap").value = s.max_gap_pct;
+  const g = d.gate;
+  $("#au-gate").innerHTML = g.checks.map((c) => `<div class="rule-top"><span>${c.ok ? "✓" : "○"} ${esc(c.name)}</span><span class="muted small">${esc(c.detail)}</span></div>`).join("")
+    + `<p class="muted small">${esc(g.note)}</p>`;
+  $("#au-open").innerHTML = d.open.length ? d.open.map((p) => {
+    const cur = p.market === "KR" ? "KRW" : "USD";
+    return `<div class="rule"><div class="rule-top"><b>${esc(p.name)}</b><span class="muted small">${mdate(p.opened_at)} 진입</span></div>
+      <div class="muted small">${p.qty.toLocaleString("ko-KR")}주 × ${fmtPrice(p.entry_price, cur)} · 손절 ${fmtPrice(p.stop, cur)} · 목표 ${fmtPrice(p.target, cur)} · 최대 ${p.max_days}거래일</div></div>`;
+  }).join("") : `<p class="muted small">없어요.</p>`;
+  $("#au-strats").innerHTML = s.strategies.length ? s.strategies.map((x) => `
+    <div class="rule"><div class="rule-top"><div><b>${esc(x.name)}</b> <span class="muted small">${esc(x.market)}:${esc(x.ticker)}</span></div>
+      <span class="pill ${x.enabled ? "on" : "offpill"}">${x.enabled ? "켜짐" : "꺼짐"}</span></div>
+      <div class="small">${esc(x.rule_text)} · 손절 ${x.stop_pct}% · 목표 ${x.target_pct}% · 최대 ${x.max_days}일</div>
+      <div class="muted small">백테스트 검증 ${fmtPct(x.backtest.in_sample_return_pct)} · 확인 ${fmtPct(x.backtest.out_sample_return_pct)} · 거래 ${x.backtest.trades ?? "-"}건 (과거 성과)</div>
+      <div class="rule-actions"><button class="secondary small-btn" data-sid="${x.id}" data-act="${x.enabled ? "off" : "on"}">${x.enabled ? "끄기" : "켜기"}</button>
+        <button class="secondary small-btn danger" data-sid="${x.id}" data-act="del">삭제</button></div></div>`).join("")
+    : `<p class="muted small">전략이 없어요. 아래에서 추가하세요.</p>`;
+  $("#au-events").innerHTML = d.events.length ? d.events.map((e) => `
+    <div class="rule"><div class="rule-top"><span><b>${esc(AUTO_ACT[e.action] || e.action)}</b> ${esc(e.name || "")}</span>
+      <span class="muted small">${esc((e.at || "").slice(5, 16).replace("T", " "))}</span></div>
+      <div class="muted small">${esc(e.detail)}</div></div>`).join("") : `<p class="muted small">아직 기록이 없어요.</p>`;
 }
 
 // ---- 모의 주문 표시 ----
