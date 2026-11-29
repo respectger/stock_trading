@@ -78,3 +78,8 @@ def test_api_macro_and_brief(tmp_path, monkeypatch):
     assert any("위험 회피" in x for x in card["data_limits"])
     b = c.post("/api/briefs/KR").json()
     assert b["macro"]["ok"] and b["summary"][0].startswith("시장 환경 위험 회피")
+
+
+def test_label_follows_source():
+    assert mc.label("DTWEXBGS", mc.SOURCE) == "달러 지수 (광의)"
+    assert "DXY" in mc.label("DTWEXBGS", "yfinance DX-Y.NYB (FRED 대신, 보조 출처)")

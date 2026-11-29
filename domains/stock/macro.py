@@ -98,3 +98,11 @@ def fmt(sid: str, v: float | None) -> str:
     _, unit, dp = SERIES[sid]
     s = f"{v:,.{dp}f}"
     return f"${s}" if unit == "$" else f"{s}{unit}"
+
+
+def label(sid: str, source: str | None) -> str:
+    """대체 출처면 실제로 받은 지표 이름으로 (예: 광의 달러 지수 대신 ICE 달러 지수 DXY)."""
+    if source and source.startswith("yfinance"):
+        return {"DTWEXBGS": "달러 지수 (ICE DXY)", "DCOILWTICO": "WTI 유가 (근월물 선물)",
+                "DGS10": "미국 10년 국채금리 (CBOE ^TNX)"}.get(sid, SERIES[sid][0])
+    return SERIES[sid][0]

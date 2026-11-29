@@ -424,7 +424,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         if not stats:
             return {"ok": False, "text": f"매크로 확인 불가 ({', '.join(errors[:3])})", "source": macro_mod.SOURCE}
         rg = macro_mod.regime(stats)
-        rows = [{"id": k, "name": macro_mod.SERIES[k][0], "date": v["date"], "value": v["value"],
+        rows = [{"id": k, "name": macro_mod.label(k, v["source"]), "date": v["date"], "value": v["value"],
                  "text": macro_mod.fmt(k, v["value"]), "chg20": v["chg20"], "chg20_pct": v["chg20_pct"],
                  "source": v["source"]} for k, v in stats.items()]
         return {"ok": True, "rows": rows, "regime": rg, "errors": errors, "source": " / ".join(sorted(srcs)),
