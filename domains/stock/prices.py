@@ -163,7 +163,9 @@ class PublicProvider:
         import FinanceDataReader as fdr
         import yfinance as yf
         lst = fdr.StockListing("S&P500")
-        names = {str(s).replace(".", "-"): str(n) for s, n in zip(lst["Symbol"], lst["Name"])}
+        # 목록에 점 없이 오는 클래스 주식(BRKB, BFB)은 yfinance 형식(BRK-B, BF-B)으로 바꾼다
+        fix = {"BRKB": "BRK-B", "BFB": "BF-B"}
+        names = {fix.get(str(s), str(s).replace(".", "-")): str(n) for s, n in zip(lst["Symbol"], lst["Name"])}
         df = yf.download(list(names), period="1mo", interval="1d", auto_adjust=False,
                          progress=False, threads=True, group_by="column")
         closes, vols = df["Close"], df["Volume"]
