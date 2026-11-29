@@ -1,4 +1,4 @@
-// 내 주식 MVP 화면 (1단계: 관심종목 가격, 2단계: 조건 신호)
+// 내 주식 MVP 화면 (1단계: 관심종목 가격, 2단계: 조건 신호, 3단계: 모의 주문 기록)
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
@@ -14,7 +14,8 @@ async function api(path, options = {}) {
     throw new Error("로그인이 필요합니다.");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || `요청 실패 (${res.status})`);
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail
+    : res.status === 422 ? "입력값을 확인하세요 (범위를 벗어났거나 비어 있어요)." : `요청 실패 (${res.status})`);
   return data;
 }
 
@@ -219,11 +220,97 @@ const TABS = {
   orders: {
     title: "모의 주문",
     render: () => `
-      <div class="card">
-        <h2>모의 주문 기록</h2>
-        <p class="muted">3단계에서 추가됩니다. 실제 주문 없이 기록만 남기고,
-        현재가 기준 평가손익을 보여줍니다.</p>
-      </div>`,
+      <div class="mockbar">모의 주문 · 실제 주문은 나가지 않아요</div>
+      <div class="card" id="pf"><p class="muted">불러오는 중…</p></div>
+      <details class="card" id="order-card">
+        <summary>모의 주문 입력</summary>
+        <form id="order-form" class="add-form">
+          <select id="o-stock" required></select>
+          <div class="seg">
+            <label><input type="radio" name="side" value="buy" checked><span>매수</span></label>
+            <label><input type="radio" name="side" value="sell"><span>매도</span></label>
+          </div>
+          <div class="two">
+            <input id="o-qty" type="number" min="1" step="1" inputmode="numeric" placeholder="수량(주)" required>
+            <input id="o-price" type="number" min="0" step="any" inputmode="decimal" placeholder="가격 (비우면 현재가)">
+          </div>
+          <input id="o-memo" maxlength="100" placeholder="메모 (선택, 예: 20일선 돌파 확인)">
+          <button type="submit" id="o-btn">확인</button>
+          <p id="o-msg" class="error small" role="alert"></p>
+          <div id="o-preview"></div>
+        </form>
+      </details>
+      <div class="card"><h2>주문 기록</h2><div id="olog"></div></div>
+      <p class="muted small">수수료·세금은 설정에 넣은 비율로만 계산해요 (기본 0 = 미반영). 미국 주식은 주문 시점 환율로 원화 환산해요.
+        종목 10%·보유 8종목·현금 20% 한도는 경고만 하고 막지는 않아요.</p>`,
+    after: async () => {
+      const load = async () => {
+        try {
+          const d = await api("/api/orders");
+          renderOrders(d);
+          return d;
+        } catch (err) { $("#pf").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+      };
+      const d = await load();
+      if (!d) return;
+      const sel = $("#o-stock");
+      sel.innerHTML = d.stocks.length
+        ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
+        : `<option value="">관심종목을 먼저 추가하세요</option>`;
+      const pre = sessionStorage.getItem("orderPreset");
+      if (pre) { sel.value = pre; sessionStorage.removeItem("orderPreset"); $("#order-card").open = true; }
+      let pending = null;
+      const body = () => {
+        const [market, ticker] = sel.value.split("/");
+        return { ticker, market, side: document.querySelector("input[name=side]:checked").value,
+          qty: Number($("#o-qty").value), price: $("#o-price").value === "" ? null : Number($("#o-price").value),
+          memo: $("#o-memo").value };
+      };
+      $("#order-form").addEventListener("input", () => { pending = null; $("#o-preview").innerHTML = ""; });
+      $("#order-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("#o-msg").textContent = "";
+        const b = body();
+        if (!b.ticker) { $("#o-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        $("#o-btn").disabled = true;
+        try {
+          const pv = await api("/api/orders/preview", { method: "POST", body: JSON.stringify(b) });
+          pending = { ...b, price: pv.order.price };   // 확인한 가격 그대로 기록
+          const o = pv.order;
+          $("#o-preview").innerHTML = `
+            <div class="preview">
+              <div class="row"><span>${esc(o.name)} ${o.side === "buy" ? "매수" : "매도"}</span><b>${o.qty.toLocaleString("ko-KR")}주 × ${fmtPrice(o.price, o.currency)}</b></div>
+              ${o.market === "US" ? `<div class="row small"><span>환율 (USD/KRW)</span><span>${o.fx.toFixed(2)} · ${esc(o.fx_source || "")} ${hhmm(o.fx_at)}</span></div>` : ""}
+              <div class="row small"><span>비용 (수수료·세금)</span><span>${fmtPrice(o.cost_local, o.currency)}</span></div>
+              <div class="row"><span>${o.side === "buy" ? "필요 금액" : "받을 금액"} (원화)</span><b>${fmtPrice(pv.total_krw, "KRW")}</b></div>
+              <div class="row small"><span>가격 출처</span><span>${esc(o.price_source || "")} ${hhmm(o.price_at)}</span></div>
+              ${pv.warnings.map((w) => `<p class="warnbox">⚠ ${esc(w)}</p>`).join("")}
+              <div class="two"><button type="button" class="secondary" id="o-cancel">취소</button>
+                <button type="button" id="o-save">모의 기록하기</button></div>
+            </div>`;
+          $("#o-cancel").onclick = () => { pending = null; $("#o-preview").innerHTML = ""; };
+          $("#o-save").onclick = async () => {
+            if (!pending) return;
+            $("#o-save").disabled = true;
+            try {
+              await api("/api/orders", { method: "POST", body: JSON.stringify(pending) });
+              pending = null;
+              $("#o-preview").innerHTML = "";
+              $("#o-qty").value = ""; $("#o-price").value = ""; $("#o-memo").value = "";
+              await load();
+            } catch (err) { $("#o-msg").textContent = err.message; $("#o-save").disabled = false; }
+          };
+        } catch (err) { $("#o-msg").textContent = err.message; }
+        finally { $("#o-btn").disabled = false; }
+      });
+      $("#olog").addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-void]");
+        if (!btn) return;
+        if (btn.dataset.confirm !== "1") { btn.dataset.confirm = "1"; btn.textContent = "한 번 더"; return; }
+        try { await api(`/api/orders/${btn.dataset.void}/void`, { method: "POST" }); await load(); }
+        catch (err) { alertInline(err.message); }
+      });
+    },
   },
   settings: {
     title: "설정",
@@ -240,15 +327,34 @@ const TABS = {
           <select id="s-refresh" class="inline-select">
             ${[1, 2, 3, 5, 10].map((m) => `<option value="${m}">${m}분</option>`).join("")}
           </select></div>
-        <div class="row"><span>모의 시작 자금</span><span id="s-capital" class="muted">-</span></div>
-        <p class="muted small">주기가 짧을수록 최신 값에 가깝지만 데이터 출처에 요청이 많아져요. 모의 자금 변경은 3단계에서 추가됩니다.</p>
+        <p class="muted small">주기가 짧을수록 최신 값에 가깝지만 데이터 출처에 요청이 많아져요.</p>
         <p id="s-msg" class="muted small"></p>
       </div>
+      <form class="card" id="mock-form">
+        <h2>모의 계좌</h2>
+        <label class="field"><span>시작 자금 (원)</span><input id="m-cap" type="number" min="1" step="1" inputmode="numeric"></label>
+        <label class="field"><span>국내 수수료 (%)</span><input id="m-fkr" type="number" min="0" max="5" step="any" inputmode="decimal"></label>
+        <label class="field"><span>국내 매도 세금 (%)</span><input id="m-tkr" type="number" min="0" max="5" step="any" inputmode="decimal"></label>
+        <label class="field"><span>미국 수수료 (%)</span><input id="m-fus" type="number" min="0" max="5" step="any" inputmode="decimal"></label>
+        <p class="muted small">비율은 쓰시는 증권사 앱에서 확인한 값을 넣으세요. 0이면 비용을 반영하지 않아요.
+          이미 기록한 주문의 비용은 바뀌지 않아요.</p>
+        <button type="submit">저장</button>
+        <p id="m-msg" class="muted small"></p>
+      </form>
       <button class="secondary" id="logout">로그아웃</button>`,
     after: async () => {
       $("#logout").addEventListener("click", async () => {
         await api("/api/logout", { method: "POST" });
         showLogin();
+      });
+      $("#mock-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await api("/api/settings/mock", { method: "PUT", body: JSON.stringify({
+            mock_capital_krw: Number($("#m-cap").value), fee_pct_kr: Number($("#m-fkr").value || 0),
+            tax_pct_kr_sell: Number($("#m-tkr").value || 0), fee_pct_us: Number($("#m-fus").value || 0) }) });
+          $("#m-msg").textContent = "저장했어요.";
+        } catch (err) { $("#m-msg").textContent = err.message; }
       });
       $("#s-refresh").addEventListener("change", async (e) => {
         try {
@@ -263,7 +369,8 @@ const TABS = {
         $("#s-ver").textContent = h.version;
         const s = await api("/api/settings");
         $("#s-refresh").value = String(s.refresh_minutes);
-        $("#s-capital").textContent = `${Number(s.mock_capital_krw).toLocaleString("ko-KR")}원`;
+        $("#m-cap").value = s.mock_capital_krw; $("#m-fkr").value = s.fee_pct_kr;
+        $("#m-tkr").value = s.tax_pct_kr_sell; $("#m-fus").value = s.fee_pct_us;
       } catch (err) {
         $("#s-health").textContent = err.message;
       }
@@ -303,6 +410,41 @@ function alertInline(msg) {
   el.className = "error small"; el.textContent = msg;
   $("#view").prepend(el);
   setTimeout(() => el.remove(), 4000);
+}
+
+// ---- 모의 주문 표시 ----
+function krw(v) { return v == null ? "확인 불가" : fmtPrice(v, "KRW"); }
+function signed(v) { return v == null ? "확인 불가" : `${v > 0 ? "+" : ""}${fmtPrice(v, "KRW")}`; }
+function renderOrders(d) {
+  const p = d.portfolio;
+  if (p.error) { $("#pf").innerHTML = `<p class="error">${esc(p.error)}</p>`; }
+  else {
+    const unreal = p.rows.reduce((a, r) => (a == null || r.pnl_krw == null ? null : a + r.pnl_krw), 0);
+    $("#pf").innerHTML = `
+      <h2>모의 계좌</h2>
+      <div class="row"><span>평가 총액</span><b>${krw(p.equity_krw)}</b></div>
+      <div class="row"><span>현금</span><span>${krw(p.cash_krw)}${p.cash_pct != null ? ` (${p.cash_pct.toFixed(1)}%)` : ""}</span></div>
+      <div class="row"><span>평가손익</span><span class="${dirClass(unreal)}">${signed(unreal)}</span></div>
+      <div class="row"><span>실현손익</span><span class="${dirClass(p.realized_krw)}">${signed(p.realized_krw)}</span></div>
+      <div class="row small muted"><span>비용 합계 · 시작 자금</span><span>${krw(p.costs_krw)} · ${krw(p.settings.mock_capital_krw)}</span></div>
+      ${p.fx ? `<div class="row small muted"><span>환율 USD/KRW</span><span>${p.fx.rate ? p.fx.rate.toFixed(2) : "확인 불가"} · ${esc(p.fx.source || "")} ${hhmm(p.fx.at)}</span></div>` : ""}
+      ${p.unpriced.length ? `<p class="warnbox">현재가를 못 가져온 종목: ${p.unpriced.map(esc).join(", ")}</p>` : ""}
+      ${p.rows.length ? `<h2 class="mt">보유</h2>` + p.rows.map((r) => `
+        <div class="rule">
+          <div class="rule-top"><b>${esc(r.name)}</b><span class="${dirClass(r.pnl_krw)}">${r.pnl_pct == null ? "-" : fmtPct(r.pnl_pct)}</span></div>
+          <div class="muted small">${r.qty.toLocaleString("ko-KR")}주 · 평균 ${fmtPrice(r.avg_local, r.currency)} · 현재 ${fmtPrice(r.price, r.currency)}
+            · 비중 ${r.weight_pct == null ? "-" : r.weight_pct.toFixed(1) + "%"}${r.weight_pct > d.limits.position_pct ? " ⚠" : ""}</div>
+          <div class="small">평가손익 <span class="${dirClass(r.pnl_krw)}">${signed(r.pnl_krw)}</span></div>
+        </div>`).join("") : `<p class="muted small mt">보유 중인 모의 종목이 없어요.</p>`}`;
+  }
+  $("#olog").innerHTML = d.orders.length ? d.orders.map((o) => `
+    <div class="row small ${o.voided ? "voided" : ""}">
+      <div><b class="${o.side === "buy" ? "up" : "down"}">${o.side === "buy" ? "매수" : "매도"}</b> ${esc(o.name)}
+        ${o.qty.toLocaleString("ko-KR")}주 × ${fmtPrice(o.price, o.currency)}
+        <div class="muted">${o.at.slice(5, 16).replace("T", " ")}${o.memo ? ` · ${esc(o.memo)}` : ""}${o.voided ? " · 취소됨" : ""}</div></div>
+      ${o.voided ? "" : `<button class="secondary small-btn" data-void="${o.id}">기록 취소</button>`}
+    </div>`).join("") : `<p class="muted small">아직 모의 주문 기록이 없어요.</p>`;
+  if (!d.orders.length && d.stocks.length) $("#order-card").open = true;
 }
 
 function renderWatchlist(d) {
@@ -375,8 +517,12 @@ async function renderStock(market, ticker) {
         ${d.rules.length ? d.rules.map((r) => ruleRow(r, false)).join("") : `<p class="muted small">걸어 둔 조건이 없어요.</p>`}
         <button class="secondary small-btn" id="add-rule">조건 추가하러 가기</button>
       </div>
-      <div class="card muted small">모의 주문 버튼은 3단계에서 추가됩니다.</div>
+      <button id="mock-order">이 종목 모의 주문</button>
       <button class="secondary danger" id="del">관심종목에서 삭제 (이 종목의 조건도 삭제)</button>`;
+    $("#mock-order").addEventListener("click", () => {
+      sessionStorage.setItem("orderPreset", `${market}/${ticker}`);
+      location.hash = "#orders";
+    });
     $("#add-rule").addEventListener("click", () => {
       sessionStorage.setItem("rulePreset", `${market}/${ticker}`);
       location.hash = "#signals";

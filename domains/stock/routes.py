@@ -1,4 +1,4 @@
-"""주식 도메인 API: 관심종목과 가격 (1단계), 조건 신호 (2단계)."""
+"""주식 도메인 API: 관심종목과 가격 (1단계), 조건 신호 (2단계), 모의 주문 기록 (3단계)."""
 from __future__ import annotations
 
 import threading
@@ -12,7 +12,8 @@ from core.config import ROOT
 from core.store import Store
 from domains.stock import market as mk
 from domains.stock import conditions as cond
-from domains.stock.prices import PriceService, PublicProvider
+from domains.stock import mock
+from domains.stock.prices import FX_KEY, PriceService, PublicProvider
 from domains.stock.signals import SignalService
 
 MAX_WATCHLIST = 30
@@ -38,7 +39,24 @@ class RulePatch(BaseModel):
     enabled: bool
 
 
-def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, background=False) -> None:
+class OrderBody(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(max_length=4)
+    side: str = Field(max_length=4)
+    qty: int
+    price: float | None = None   # 비우면 마지막 가격
+    memo: str = Field(default="", max_length=100)
+
+
+class MockSettingsBody(BaseModel):
+    mock_capital_krw: float = Field(gt=0, le=100_000_000_000)
+    fee_pct_kr: float = Field(ge=0, le=5)
+    tax_pct_kr_sell: float = Field(ge=0, le=5)
+    fee_pct_us: float = Field(ge=0, le=5)
+
+
+def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, background=False,
+             orders_dir=None) -> None:
     """background=True 면 앱이 켜져 있는 동안 새로고침 주기마다 조건을 확인한다 (run.py 에서 켬)."""
     store: Store = app.state.store
     cache = Store(cache_dir or ROOT / "data" / "cache" / "prices")
@@ -52,6 +70,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     app.state.prices = prices
     signals = SignalService(store, Store(journal_dir or ROOT / "journal" / "signals"), prices)
     app.state.signals = signals
+    book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"))
+    app.state.book = book
     router = APIRouter(prefix="/api")
 
     def load() -> list[dict]:
@@ -178,6 +198,107 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         saved["refresh_minutes"] = minutes
         store.write("app_settings", saved)
         return {"refresh_minutes": minutes}
+
+    # ---- 모의 주문 (3단계) ----
+    def fx_now() -> dict:
+        res = prices.get(*FX_KEY)
+        if not res["ok"]:
+            return {"rate": None, "source": res.get("source"), "at": None, "error": res.get("error")}
+        return {"rate": res["quote"]["price"], "source": res["source"], "at": res["fetched_at"],
+                "bar_date": res["quote"]["bar_date"], "stale": res["stale"], "error": res["error"]}
+
+    def marks_for(keys) -> dict:
+        res = prices.get_many(sorted(keys)) if keys else {}
+        return {k: (v["quote"]["price"] if v["ok"] else None) for k, v in res.items()}
+
+    def make_order(body: OrderBody) -> tuple[dict, dict]:
+        ticker, market = body.ticker.upper(), body.market.upper()
+        items = load()
+        idx = find(items, ticker, market)
+        if idx is None:
+            raise HTTPException(400, "관심종목에 있는 종목만 모의 주문할 수 있어요.")
+        q = prices.get(ticker, market)
+        price = body.price
+        if price is None:
+            if not q["ok"]:
+                raise HTTPException(400, f"현재가를 못 가져왔어요. 가격을 직접 입력하세요. ({q['error']})")
+            price = q["quote"]["price"]
+        fx = {"rate": 1.0, "source": None, "at": None} if market == "KR" else fx_now()
+        try:
+            order = book.build(ticker, market, items[idx]["name"], body.side, body.qty, price, fx["rate"],
+                               fx_source=fx.get("source"), fx_at=fx.get("at"),
+                               price_source=q.get("source") if body.price is None else "직접 입력",
+                               price_at=q.get("fetched_at") if body.price is None else None, memo=body.memo)
+        except mock.OrderError as exc:
+            raise HTTPException(400, str(exc))
+        return order, fx
+
+    def portfolio() -> dict:
+        s = book.settings()
+        try:
+            led = mock.ledger(book.orders(), s["mock_capital_krw"])
+        except mock.OrderError as exc:
+            # 시작 자금을 줄여서 과거 기록과 안 맞는 경우 등
+            return {"error": f"모의 계좌 계산 오류: {exc} 설정의 시작 자금을 확인하세요."}
+        fx = fx_now() if any(m == "US" for _, m in led["positions"]) else None
+        snap = mock.snapshot(led, marks_for(set(led["positions"])), fx["rate"] if fx else 1.0)
+        return {**snap, "fx": fx, "settings": s}
+
+    @router.get("/orders")
+    def orders_view():
+        return {"portfolio": portfolio(),
+                "orders": list(reversed(book.orders()))[:200],
+                "stocks": [{"ticker": it["ticker"], "market": it["market"], "name": it["name"]} for it in load()],
+                "limits": {"position_pct": mock.LIMIT_POSITION_PCT, "holdings": mock.LIMIT_HOLDINGS,
+                           "cash_min_pct": mock.LIMIT_CASH_MIN_PCT}}
+
+    @router.post("/orders/preview")
+    def preview(body: OrderBody):
+        """기록 전에 금액·비용·리스크 경고를 보여준다. 아무것도 저장하지 않는다."""
+        order, _ = make_order(body)
+        try:
+            after = mock.ledger(book.orders() + [order], book.settings()["mock_capital_krw"])
+        except mock.OrderError as exc:
+            raise HTTPException(400, str(exc))
+        keys = set(after["positions"])
+        marks = {**marks_for(keys), (order["ticker"], order["market"]): order["price"]}
+        if order["market"] == "US":
+            fx_rate = order["fx"]
+        else:
+            fx_rate = fx_now()["rate"] if any(m == "US" for _, m in keys) else 1.0
+        sign = 1 if order["side"] == "buy" else -1
+        return {"order": order, "warnings": book.warnings(order, marks, fx_rate),
+                "total_krw": order["qty"] * order["price"] * order["fx"] + sign * order["cost_local"] * order["fx"]}
+
+    @router.post("/orders")
+    def record(body: OrderBody):
+        order, _ = make_order(body)
+        try:
+            return book.add(order)
+        except mock.OrderError as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/orders/{order_id}/void")
+    def void(order_id: str):
+        try:
+            return book.void(order_id)
+        except KeyError:
+            raise HTTPException(404, "기록을 찾을 수 없어요.")
+        except mock.OrderError as exc:
+            raise HTTPException(400, f"이 기록을 취소하면 계산이 맞지 않아요: {exc}")
+
+    @router.put("/settings/mock")
+    def set_mock(body: MockSettingsBody):
+        saved = store.read("app_settings", {}) or {}
+        prev = dict(saved)
+        saved.update(body.model_dump())
+        store.write("app_settings", saved)
+        try:
+            mock.ledger(book.orders(), body.mock_capital_krw)
+        except mock.OrderError as exc:
+            store.write("app_settings", prev)
+            raise HTTPException(400, f"이 시작 자금으로는 기존 기록이 맞지 않아요: {exc}")
+        return book.settings()
 
     app.include_router(router)
 

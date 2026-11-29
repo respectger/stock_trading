@@ -81,3 +81,20 @@ button.danger { color: var(--error); border-color: var(--error); }
 .rule-actions { display: flex; gap: 8px; margin-top: 4px; }
 .nowrap { white-space: nowrap; }
 .row > div { min-width: 0; }
+
+/* 3단계: 모의 주문 */
+.mockbar { font-size: 12px; font-weight: 600; text-align: center; padding: 6px; margin-bottom: 12px;
+  border-radius: 8px; background: #fef3c7; color: #92400e; }
+@media (prefers-color-scheme: dark) { .mockbar { background: #3b2f12; color: #fcd34d; } }
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg span { display: block; text-align: center; padding: 10px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
+.seg input:checked + span { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.preview { display: grid; gap: 4px; border: 1px solid var(--accent); border-radius: 12px; padding: 12px; margin-top: 4px; }
+.warnbox { margin: 4px 0; padding: 8px 10px; border-radius: 8px; background: #fef3c7; color: #92400e; font-size: 13px; }
+@media (prefers-color-scheme: dark) { .warnbox { background: #3b2f12; color: #fcd34d; } }
+.voided { opacity: .5; text-decoration: line-through; }
+.mt { margin-top: 12px; }
+.field { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 8px; margin: 8px 0; }
+.two > *, .seg > *, .field > * { min-width: 0; }
+.seg label { position: relative; }

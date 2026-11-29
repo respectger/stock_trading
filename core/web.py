@@ -16,7 +16,7 @@ from core.store import Store
 
 STATIC_DIR = ROOT / "web" / "static"
 KST = ZoneInfo("Asia/Seoul")
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # 로그인 없이 열 수 있는 API
 PUBLIC_API = {"/api/health", "/api/login", "/api/logout", "/api/session"}
@@ -89,6 +89,9 @@ def create_app(settings: Settings, extensions=()) -> FastAPI:
         return {
             "refresh_minutes": saved.get("refresh_minutes", 3),
             "mock_capital_krw": saved.get("mock_capital_krw", 10_000_000),
+            "fee_pct_kr": saved.get("fee_pct_kr", 0.0),
+            "tax_pct_kr_sell": saved.get("tax_pct_kr_sell", 0.0),
+            "fee_pct_us": saved.get("fee_pct_us", 0.0),
         }
 
     for register in extensions:

@@ -20,7 +20,9 @@ from domains.stock.market import KST
 
 MIN_FORCE_SECONDS = 60
 HISTORY_DAYS = 270  # 약 9개월: 2단계 신호(이동평균 60일, RSI, 거래량 평균)에 충분한 길이
-SOURCES = {"KR": "FinanceDataReader (네이버 금융)", "US": "yfinance (Yahoo Finance)"}
+SOURCES = {"KR": "FinanceDataReader (네이버 금융)", "US": "yfinance (Yahoo Finance)",
+           "FX": "yfinance (Yahoo Finance, USD/KRW)"}
+FX_KEY = ("USDKRW", "FX")  # 모의 주문 원화 환산용 환율
 
 Bar = dict  # {"date": "YYYY-MM-DD", "open", "high", "low", "close", "volume"}
 
@@ -70,6 +72,9 @@ class PublicProvider:
         if market == "KR":
             import FinanceDataReader as fdr
             df = fdr.DataReader(ticker, start)
+        elif market == "FX":
+            import yfinance as yf
+            df = yf.Ticker("KRW=X").history(start=start, interval="1d", auto_adjust=False)
         else:
             import yfinance as yf
             df = yf.Ticker(ticker).history(start=start, interval="1d", auto_adjust=False)

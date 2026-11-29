@@ -92,7 +92,7 @@ def env(tmp_path, monkeypatch):
     clock = {"t": 1_000_000.0}
     app = create_app(load_settings(env_path=e, data_dir=tmp_path / "app"),
                      extensions=[lambda a: register(a, provider=fake, cache_dir=tmp_path / "cache",
-                                                    journal_dir=tmp_path / "journal")])
+                                                    journal_dir=tmp_path / "journal", orders_dir=tmp_path / "orders")])
     app.state.prices.clock = lambda: clock["t"]
     c = TestClient(app)
     c.post("/api/login", json={"pin": "2468"})

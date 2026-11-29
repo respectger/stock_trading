@@ -8,7 +8,7 @@
 | 폴더 | 내용 |
 |---|---|
 | `core/` | 공통 틀: 설정, PIN 로그인, 저장 계층(store), 웹 서버 |
-| `domains/stock/` | 주식 기능 (관심종목·신호·모의 주문, 1~3단계) |
+| `domains/stock/` | 주식 기능: 가격(`prices.py`), 조건 신호(`conditions.py`, `signals.py`), 모의 주문(`mock.py`) |
 | `web/static/` | 화면 (휴대폰 우선, 홈 화면 앱 설치 지원) |
 | `tests/` | 네트워크 없이 도는 테스트 |
 
