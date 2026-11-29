@@ -39,6 +39,7 @@ def ledger(orders: list[dict], capital_krw: float) -> dict:
     cash = float(capital_krw)
     pos: dict[tuple[str, str], dict] = {}
     realized = 0.0
+    realized_events: list[tuple[str, float]] = []   # (주문 시각, 실현손익) - 일일·월간 손실 점검용
     total_costs = 0.0
     for o in orders:
         if o.get("voided"):
@@ -64,10 +65,12 @@ def ledger(orders: list[dict], capital_krw: float) -> dict:
             p["qty"] -= o["qty"]
             cash += gross_krw - cost_krw
             realized += gross_krw - cost_krw - basis_krw
+            realized_events.append((o.get("at", ""), gross_krw - cost_krw - basis_krw))
         if cash < -1e-6:
             raise OrderError("모의 현금이 부족해요 (미수·신용은 쓰지 않아요).")
     holdings = {k: v for k, v in pos.items() if v["qty"] > 0}
-    return {"cash_krw": cash, "positions": holdings, "realized_krw": realized, "costs_krw": total_costs}
+    return {"cash_krw": cash, "positions": holdings, "realized_krw": realized, "costs_krw": total_costs,
+            "realized_events": realized_events}
 
 
 class MockBook:

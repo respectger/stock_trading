@@ -13,6 +13,7 @@ from core.store import Store
 from domains.stock import market as mk
 from domains.stock import conditions as cond
 from domains.stock import mock
+from domains.stock import risk
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
 from domains.stock.signals import SignalService
 
@@ -46,6 +47,16 @@ class OrderBody(BaseModel):
     qty: int
     price: float | None = None   # 비우면 마지막 가격
     memo: str = Field(default="", max_length=100)
+    stop: float | None = None    # 손절가 (선택, 매수 시 리스크 점검용)
+    target: float | None = None  # 목표가 (선택)
+
+
+class SizeBody(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(max_length=4)
+    entry: float | None = None   # 비우면 마지막 가격
+    stop: float
+    target: float
 
 
 class MockSettingsBody(BaseModel):
@@ -231,7 +242,41 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                                price_at=q.get("fetched_at") if body.price is None else None, memo=body.memo)
         except mock.OrderError as exc:
             raise HTTPException(400, str(exc))
+        order["stop"], order["target"] = body.stop, body.target
         return order, fx
+
+    def risk_check(ticker: str, market: str, entry: float, stop: float, target: float,
+                   extra_orders: list | None = None) -> dict:
+        """현재 모의 계좌 기준으로 수량을 계산하고 한도를 점검한다."""
+        st = book.settings()
+        led = mock.ledger(book.orders() + (extra_orders or []), st["mock_capital_krw"])
+        keys = set(led["positions"])
+        need_fx = market == "US" or any(m == "US" for _, m in keys)
+        fx_rate = fx_now()["rate"] if need_fx else 1.0
+        if need_fx and not fx_rate:
+            raise HTTPException(400, "환율을 가져오지 못해 원화 기준 계산을 할 수 없어요.")
+        snap = mock.snapshot(led, marks_for(keys), fx_rate)
+        if snap["equity_krw"] is None:
+            raise HTTPException(400, f"현재가를 못 가져온 보유 종목이 있어 계산할 수 없어요: {', '.join(snap['unpriced'])}")
+        row = next((r for r in snap["rows"] if (r["ticker"], r["market"]) == (ticker, market)), None)
+        today = datetime.now(mk.KST).date().isoformat()
+        acc = risk.Account(
+            equity_krw=snap["equity_krw"], cash_krw=snap["cash_krw"],
+            position_krw=row["mv_krw"] if row else 0.0, holdings=len(snap["rows"]), holds_this=row is not None,
+            realized_today_krw=sum(v for at, v in led["realized_events"] if at[:10] == today),
+            realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]))
+        if market == "KR":
+            buy_c, sell_c = st["fee_pct_kr"], st["fee_pct_kr"] + st["tax_pct_kr_sell"]
+        else:
+            buy_c = sell_c = st["fee_pct_us"]
+        try:
+            res = risk.size(acc, entry, stop, target, fx=fx_rate if market == "US" else 1.0,
+                            buy_cost_pct=buy_c, sell_cost_pct=sell_c)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return {**res, "entry": entry, "stop": stop, "target": target, "equity_krw": snap["equity_krw"],
+                "currency": mk.MARKETS[market]["currency"], "fx": fx_rate if market == "US" else None,
+                "limits": risk.LIMITS}
 
     def portfolio() -> dict:
         s = book.settings()
@@ -267,8 +312,31 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         else:
             fx_rate = fx_now()["rate"] if any(m == "US" for _, m in keys) else 1.0
         sign = 1 if order["side"] == "buy" else -1
-        return {"order": order, "warnings": book.warnings(order, marks, fx_rate),
+        warns = book.warnings(order, marks, fx_rate)
+        risk_res = None
+        if order["side"] == "buy" and body.stop and body.target:
+            risk_res = risk_check(order["ticker"], order["market"], order["price"], body.stop, body.target)
+            warns = risk.check_qty(risk_res, order["qty"]) + warns
+        elif order["side"] == "buy":
+            warns = ["손절가·목표가를 넣지 않아 1회 손실 한도와 R:R을 점검하지 못했어요."] + warns
+        return {"order": order, "warnings": warns, "risk": risk_res,
                 "total_krw": order["qty"] * order["price"] * order["fx"] + sign * order["cost_local"] * order["fx"]}
+
+    @router.post("/risk/size")
+    def risk_size(body: SizeBody):
+        ticker, market = body.ticker.upper(), body.market.upper()
+        if find(load(), ticker, market) is None:
+            raise HTTPException(400, "관심종목에 있는 종목만 계산할 수 있어요.")
+        entry = body.entry
+        q = prices.get(ticker, market)
+        if entry is None:
+            if not q["ok"]:
+                raise HTTPException(400, f"현재가를 못 가져왔어요. 진입가를 직접 입력하세요. ({q['error']})")
+            entry = q["quote"]["price"]
+        res = risk_check(ticker, market, entry, body.stop, body.target)
+        res["price_source"] = q.get("source") if body.entry is None else "직접 입력"
+        res["price_at"] = q.get("fetched_at") if body.entry is None else None
+        return res
 
     @router.post("/orders")
     def record(body: OrderBody):

@@ -234,6 +234,12 @@ const TABS = {
             <input id="o-qty" type="number" min="1" step="1" inputmode="numeric" placeholder="수량(주)" required>
             <input id="o-price" type="number" min="0" step="any" inputmode="decimal" placeholder="가격 (비우면 현재가)">
           </div>
+          <div class="two">
+            <input id="o-stop" type="number" min="0" step="any" inputmode="decimal" placeholder="손절가 (매수 시)">
+            <input id="o-target" type="number" min="0" step="any" inputmode="decimal" placeholder="목표가 (매수 시)">
+          </div>
+          <button type="button" class="secondary" id="o-size">한도 안에서 수량 계산</button>
+          <div id="o-sizebox"></div>
           <input id="o-memo" maxlength="100" placeholder="메모 (선택, 예: 20일선 돌파 확인)">
           <button type="submit" id="o-btn">확인</button>
           <p id="o-msg" class="error small" role="alert"></p>
@@ -264,8 +270,20 @@ const TABS = {
         const [market, ticker] = sel.value.split("/");
         return { ticker, market, side: document.querySelector("input[name=side]:checked").value,
           qty: Number($("#o-qty").value), price: $("#o-price").value === "" ? null : Number($("#o-price").value),
-          memo: $("#o-memo").value };
+          memo: $("#o-memo").value, stop: optNum("#o-stop"), target: optNum("#o-target") };
       };
+      $("#o-size").addEventListener("click", async () => {
+        $("#o-msg").textContent = "";
+        const b = body();
+        if (!b.ticker) { $("#o-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        if (!b.stop || !b.target) { $("#o-msg").textContent = "손절가와 목표가를 넣어 주세요."; return; }
+        try {
+          const r = await api("/api/risk/size", { method: "POST", body: JSON.stringify({
+            ticker: b.ticker, market: b.market, entry: b.price, stop: b.stop, target: b.target }) });
+          $("#o-sizebox").innerHTML = riskBox(r);
+          if (r.ok) $("#o-qty").value = r.qty;
+        } catch (err) { $("#o-msg").textContent = err.message; }
+      });
       $("#order-form").addEventListener("input", () => { pending = null; $("#o-preview").innerHTML = ""; });
       $("#order-form").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -284,6 +302,7 @@ const TABS = {
               <div class="row small"><span>비용 (수수료·세금)</span><span>${fmtPrice(o.cost_local, o.currency)}</span></div>
               <div class="row"><span>${o.side === "buy" ? "필요 금액" : "받을 금액"} (원화)</span><b>${fmtPrice(pv.total_krw, "KRW")}</b></div>
               <div class="row small"><span>가격 출처</span><span>${esc(o.price_source || "")} ${hhmm(o.price_at)}</span></div>
+              ${pv.risk ? `<div class="row small"><span>R:R · 손절 시 예상 손실</span><span>${pv.risk.rr.toFixed(2)} · ${fmtPrice(o.qty * pv.risk.loss_per_share_krw, "KRW")}</span></div>` : ""}
               ${pv.warnings.map((w) => `<p class="warnbox">⚠ ${esc(w)}</p>`).join("")}
               <div class="two"><button type="button" class="secondary" id="o-cancel">취소</button>
                 <button type="button" id="o-save">모의 기록하기</button></div>
@@ -410,6 +429,24 @@ function alertInline(msg) {
   el.className = "error small"; el.textContent = msg;
   $("#view").prepend(el);
   setTimeout(() => el.remove(), 4000);
+}
+
+// ---- 리스크 점검 표시 ----
+function optNum(sel) { const v = $(sel).value; return v === "" ? null : Number(v); }
+function riskBox(r) {
+  const cur = r.currency;
+  return `
+    <div class="preview">
+      <div class="row"><span>제안 수량</span><b>${r.ok ? `${r.qty.toLocaleString("ko-KR")}주` : "매매 안 함"}</b></div>
+      <div class="row small"><span>진입 · 손절 · 목표</span><span>${fmtPrice(r.entry, cur)} · ${fmtPrice(r.stop, cur)} · ${fmtPrice(r.target, cur)}</span></div>
+      <div class="row small"><span>R:R (비용 반영)</span><span class="${r.rr >= r.limits.min_rr ? "" : "error"}">${r.rr.toFixed(2)} (최소 ${r.limits.min_rr})</span></div>
+      <div class="row small"><span>손절 시 예상 손실</span><span>${fmtPrice(r.expected_loss_krw, "KRW")} (계좌 ${(r.expected_loss_krw / r.equity_krw * 100).toFixed(2)}%)</span></div>
+      ${r.checks.map((c) => `<div class="row small"><span>${esc(c.name)} (${esc(c.limit)})${c.name === r.binding ? " ◀" : ""}</span><span>최대 ${c.max_qty.toLocaleString("ko-KR")}주</span></div>`).join("")}
+      <div class="row small muted"><span>섹터 30%</span><span>${esc(r.sector)}</span></div>
+      ${r.fx ? `<div class="row small muted"><span>환율</span><span>${r.fx.toFixed(2)}</span></div>` : ""}
+      ${r.blocked.map((w) => `<p class="warnbox">⛔ ${esc(w)}</p>`).join("")}
+      <p class="muted small">${esc(r.note)}</p>
+    </div>`;
 }
 
 // ---- 모의 주문 표시 ----
