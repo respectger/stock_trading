@@ -1,0 +1,39 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./secrets/**)",
+      "Edit(./.env)",
+      "Edit(./.env.*)",
+      "Bash(cat .env*)",
+      "Bash(*printenv*)",
+      "Bash(env)",
+      "Bash(*conditional-orders*)",
+      "Bash(*/orders*)",
+      "Bash(curl*-X POST*)",
+      "Bash(curl*-X PUT*)",
+      "Bash(curl*-X PATCH*)",
+      "Bash(curl*-X DELETE*)",
+      "Bash(curl*--data*)",
+      "Bash(git push*)"
+    ],
+    "ask": [
+      "Bash(pip install*)",
+      "Bash(npm install*)",
+      "Write(./CLAUDE.md)",
+      "Edit(./CLAUDE.md)",
+      "Edit(./.claude/settings.json)"
+    ],
+    "allow": [
+      "Read(./data/**)",
+      "Read(./journal/**)",
+      "Read(./reports/**)",
+      "Write(./data/**)",
+      "Write(./journal/**)",
+      "Write(./reports/**)",
+      "Bash(python scripts/*)",
+      "Bash(python3 scripts/*)"
+    ]
+  }
+}
