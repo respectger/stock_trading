@@ -115,3 +115,12 @@ table.bt tbody th { text-align: left; font-weight: 500; color: var(--muted); }
 .right { text-align: right; white-space: nowrap; }
 .check { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .check input { width: auto; }
+
+/* 매매 일지 */
+.bar { height: 8px; border-radius: 999px; background: var(--line); overflow: hidden; margin: 6px 0; }
+.bar span { display: block; height: 100%; background: var(--accent); }
+details.week, details.trade { border-bottom: 1px solid var(--line); padding: 10px 0; }
+details.week > summary, details.trade > summary { cursor: pointer; list-style: none; }
+details.week > summary { display: flex; gap: 8px; align-items: baseline; }
+details.week > summary .right { margin-left: auto; }
+textarea { font: inherit; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); width: 100%; }

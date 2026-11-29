@@ -286,6 +286,44 @@ const TABS = {
       } catch (err) { $("#br-body").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
     },
   },
+  journal: {
+    title: "매매 일지",
+    nav: "orders",
+    render: () => `
+      <div id="jr-root"><a href="#orders" class="back">‹ 모의 주문</a>
+      <div id="jr-top"><p class="muted">불러오는 중…</p></div>
+      <div class="card"><h2>주간 복기</h2><div id="jr-weeks"></div></div>
+      <div class="card"><h2>거래</h2><div id="jr-trades"></div></div>
+      <div id="jr-compare"></div>
+      <a class="btnlink" href="/api/export/trades.csv">거래 일지 CSV 내려받기</a>
+      <p class="muted small">모의 주문을 '처음 산 날부터 다 판 날까지' 한 거래로 묶어요. 손익은 수수료·세금을 뺀 원화 기준이에요.
+        R은 손익을 계획한 손절폭(1R)으로 나눈 값이에요. 모의 기록이며 미래 성과를 보장하지 않아요.</p></div>`,
+    after: async () => {
+      const load = async () => {
+        try { renderJournal(await api("/api/journal")); }
+        catch (err) { $("#jr-top").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+      };
+      $("#jr-root").addEventListener("submit", async (e) => {
+        const f = e.target;
+        if (f.dataset.trade) {
+          e.preventDefault();
+          try {
+            await api(`/api/journal/trades/${encodeURIComponent(f.dataset.trade)}/note`, { method: "PUT", body: JSON.stringify({
+              exit_reason: f.exit_reason.value, followed: f.followed.value, lesson: f.lesson.value }) });
+            f.querySelector(".msg").textContent = "저장했어요.";
+            await load();
+          } catch (err) { f.querySelector(".msg").textContent = err.message; }
+        } else if (f.dataset.week) {
+          e.preventDefault();
+          try {
+            const r = await api(`/api/journal/weeks/${encodeURIComponent(f.dataset.week)}/memo`, { method: "PUT", body: JSON.stringify({ text: f.memo.value }) });
+            f.querySelector(".msg").textContent = `저장했어요 (${r.file}).`;
+          } catch (err) { f.querySelector(".msg").textContent = err.message; }
+        }
+      });
+      await load();
+    },
+  },
   backtest: {
     title: "조건 백테스트",
     nav: "signals",
@@ -380,6 +418,7 @@ const TABS = {
     title: "모의 주문",
     render: () => `
       <div class="mockbar">모의 주문 · 실제 주문은 나가지 않아요</div>
+      <a class="btnlink" href="#journal">매매 일지 · 주간 복기 ›</a>
       <div class="card" id="approve-card">
         <div class="rule-top"><h2>승인 주문 (모의 모드)</h2><button class="small-btn" id="kill">-</button></div>
         <div id="reqs"><p class="muted small">불러오는 중…</p></div>
@@ -853,6 +892,74 @@ function renderWatchlist(d) {
         <div class="muted small src">${sourceLine(it)}</div>
       </a>`;
   }).join("");
+}
+
+// ---- 매매 일지 표시 ----
+function wonSigned(v) { return v == null ? "확인 불가" : `<span class="${dirClass(v)}">${v > 0 ? "+" : ""}${fmtPrice(v, "KRW")}</span>`; }
+function statsRows(s) {
+  const pct0 = (v) => (v == null ? "확인 불가" : `${v.toFixed(0)}%`);
+  return `
+    <div class="row small"><span>완료 거래</span><span>${s.trades}건 (이익 ${s.wins} · 손실 ${s.losses})</span></div>
+    <div class="row small"><span>승률</span><span>${pct0(s.win_rate_pct)}</span></div>
+    <div class="row small"><span>평균 이익 / 평균 손실</span><span>${pctOr(s.avg_win_pct)} / ${pctOr(s.avg_loss_pct)}</span></div>
+    <div class="row small"><span>손익비</span><span>${s.payoff == null ? "확인 불가" : s.payoff.toFixed(2)}</span></div>
+    <div class="row small"><span>거래당 기대값</span><span>${wonSigned(s.expectancy_krw)}</span></div>
+    <div class="row small"><span>합계 손익 (비용 ${fmtPrice(s.costs_krw, "KRW")})</span><span>${wonSigned(s.total_pnl_krw)}</span></div>
+    <div class="row small"><span>평균 R</span><span>${s.avg_r == null ? "확인 불가" : `${s.avg_r > 0 ? "+" : ""}${s.avg_r.toFixed(2)}R (${s.r_count}건)`}</span></div>
+    <div class="row small"><span>규칙 지킨 비율</span><span>${s.rules_followed_pct == null ? "메모 없음" : `${pct0(s.rules_followed_pct)} (${s.rules_judged}건 응답)`}</span></div>
+    ${s.no_plan ? `<div class="row small"><span>손절·목표 없이 한 거래</span><span class="warn">${s.no_plan}건</span></div>` : ""}
+    ${s.small_sample && s.trades ? `<div class="warnbox">거래 ${s.trades}건으로 표본이 적어 결론을 유보해요.</div>` : ""}`;
+}
+function renderJournal(d) {
+  const p = d.progress;
+  $("#jr-top").innerHTML = `
+    <div class="card"><h2>기록 진행</h2>
+      <div class="row small"><span>첫 모의 주문</span><span>${p.first || "아직 없음"}</span></div>
+      <div class="row small"><span>기록 기간</span><span>${p.days}일 / 목표 ${p.goal_days}일</span></div>
+      <div class="bar"><span style="width:${p.pct.toFixed(0)}%"></span></div>
+      <p class="muted small">실계좌·자동화 논의는 최소 3개월 기록과 비용 반영 후 성과가 확인된 뒤에만 해요.</p>
+    </div>
+    <div class="card"><h2>전체 성적</h2>${statsRows(d.overall)}</div>`;
+  $("#jr-weeks").innerHTML = d.weeks.length ? d.weeks.map((w) => `
+    <details class="week"><summary><b>${esc(w.week)}</b> <span class="muted small">${w.from.slice(5)}~${w.to.slice(5)}</span>
+      <span class="right">${w.trades}건 ${wonSigned(w.total_pnl_krw)}</span></summary>
+      ${statsRows(w)}
+      <form data-week="${esc(w.week)}" class="add-form">
+        <textarea name="memo" rows="3" maxlength="2000" placeholder="이번 주 잘한 점, 고칠 점, 다음 주 할 일">${esc(w.memo)}</textarea>
+        <button type="submit" class="secondary">복기 메모 저장</button><p class="msg muted small"></p>
+      </form></details>`).join("") : `<p class="muted small">아직 끝난 거래가 없어요. 모의 주문으로 사고 다 팔면 여기에 주별로 모여요.</p>`;
+  const F = { yes: "지킴", no: "안 지킴", unknown: "모름" };
+  $("#jr-trades").innerHTML = d.trades.length ? d.trades.map((t) => {
+    const n = t.note || {};
+    const cur = t.market === "KR" ? "KRW" : "USD";
+    return `
+    <details class="trade"><summary>
+      <div class="rule-top"><div><b>${esc(t.name)}</b> <span class="muted small">${esc(t.ticker)}</span></div>
+        <div class="right">${t.status === "open" ? `<span class="pill">보유 중</span> ${wonSigned(t.unrealized_krw)}` : `${pctOr(t.return_pct)} ${wonSigned(t.pnl_krw)}`}</div></div>
+      <div class="muted small">${t.opened_at.slice(2, 10)} → ${t.closed_at ? t.closed_at.slice(2, 10) : "보유 중"}${t.days ? ` (${t.days}일)` : ""}
+${t.status === "open" ? "" : ` · ${esc(t.vs_plan)}`}${t.r_multiple != null ? ` · ${t.r_multiple > 0 ? "+" : ""}${t.r_multiple.toFixed(2)}R` : ""}${n.followed ? ` · 규칙 ${F[n.followed]}` : ""}</div>
+    </summary>
+      <div class="row small"><span>수량 · 평균 매수 / 매도</span><span>${t.qty_bought}주 · ${fmtNum(t.avg_buy, cur)} / ${fmtNum(t.avg_sell, cur)}</span></div>
+      <div class="row small"><span>손절 · 목표</span><span>${fmtNum(t.stop, cur)} · ${fmtNum(t.target, cur)}</span></div>
+      <div class="row small"><span>비용</span><span>${fmtPrice(t.costs_krw, "KRW")}</span></div>
+      <div class="row small"><span>연결된 신호</span><span>${t.signal ? esc(t.signal.rule) : "없음"}</span></div>
+      ${t.entry_memo ? `<div class="row small"><span>진입 메모</span><span>${esc(t.entry_memo)}</span></div>` : ""}
+      <form data-trade="${esc(t.id)}" class="add-form">
+        <input name="exit_reason" maxlength="300" placeholder="청산 이유 (예: 손절가 도달)" value="${esc(n.exit_reason || "")}">
+        <select name="followed">${["unknown", "yes", "no"].map((k) => `<option value="${k}" ${n.followed === k ? "selected" : ""}>규칙(손절·목표·한도) ${F[k]}</option>`).join("")}</select>
+        <textarea name="lesson" rows="2" maxlength="500" placeholder="배운 점">${esc(n.lesson || "")}</textarea>
+        <button type="submit" class="secondary">메모 저장</button><p class="msg muted small"></p>
+      </form>
+    </details>`;
+  }).join("") : `<p class="muted small">아직 모의 주문이 없어요.</p>`;
+  $("#jr-compare").innerHTML = d.compare.length ? `<div class="card"><h2>백테스트 vs 실제(모의)</h2>
+    <div class="tablewrap"><table class="bt"><thead><tr><th></th><th>거래</th><th>승률</th><th>거래당 평균</th></tr></thead><tbody>
+    ${d.compare.map((c) => `
+      <tr><th colspan="4">${esc(c.name)} · ${esc(c.rule)}</th></tr>
+      <tr><th>실제</th><td>${c.actual.trades}</td><td>${c.actual.win_rate_pct == null ? "-" : c.actual.win_rate_pct.toFixed(0) + "%"}</td><td>${pctCell(c.actual.avg_trade_pct)}</td></tr>
+      <tr><th>백테스트</th>${c.backtest ? `<td>${c.backtest.trades}</td><td>${c.backtest.win_rate_pct == null ? "-" : c.backtest.win_rate_pct.toFixed(0) + "%"}</td><td>${pctCell(c.backtest.avg_trade_pct)}</td>`
+        : `<td colspan="3" class="muted">같은 조건 백테스트 없음</td>`}</tr>`).join("")}
+    </tbody></table></div><p class="muted small">진입 전 5일 안에 그 종목 조건 신호가 있었던 거래만 묶었어요.</p></div>` : "";
 }
 
 // ---- 브리핑 표시 ----

@@ -19,6 +19,7 @@ from domains.stock import export, mock
 from domains.stock import risk
 from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
+from domains.stock import journal as jr
 from domains.stock.prices import INDEXES
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
@@ -99,6 +100,16 @@ class BacktestBody(BaseModel):
     max_days: int = Field(20, ge=1, le=250)
     years: int = Field(5, ge=1, le=10)
     slippage_pct: float = Field(0.1, ge=0, le=5)
+
+
+class TradeNoteBody(BaseModel):
+    exit_reason: str = Field(default="", max_length=300)
+    followed: str = Field(default="unknown", pattern="^(yes|no|unknown)$")
+    lesson: str = Field(default="", max_length=500)
+
+
+class WeekMemoBody(BaseModel):
+    text: str = Field(default="", max_length=2000)
 
 
 class PushSubBody(BaseModel):
@@ -462,6 +473,14 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             data = export.to_csv(list(reversed(book.orders())), export.ORDER_COLS)
         elif kind == "requests":
             data = export.to_csv(export.flatten_requests(orders_svc.requests(limit=10_000)), export.REQUEST_COLS)
+        elif kind == "trades":
+            notes = trade_notes()
+            follow = {"yes": "지킴", "no": "안 지킴", "unknown": "모름"}
+            rows = [{**t, "signal_rule": (t["signal"] or {}).get("rule"),
+                     **{k: v for k, v in notes.get(t["id"], {}).items() if k in ("exit_reason", "lesson")},
+                     "followed": follow.get(notes.get(t["id"], {}).get("followed"), "")}
+                    for t in reversed(trips())]
+            data = export.to_csv(rows, export.TRADE_COLS)
         else:
             raise HTTPException(404, "내보낼 수 없는 종류예요.")
         return download(data, f"{kind}_{stamp}.csv", "text/csv; charset=utf-8")
@@ -582,6 +601,76 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             raise HTTPException(404, "리포트 파일이 없어요.")
         return data
 
+    # ---- 매매 일지·주간 복기 ----
+    journal_trades = Store(journal_root / "trades")
+    reviews = Store(journal_root / "reviews")
+
+    def trade_notes() -> dict:
+        return store.read("trade_notes", {}) or {}
+
+    def week_notes() -> dict:
+        return store.read("week_notes", {}) or {}
+
+    def trips() -> list[dict]:
+        return jr.round_trips(book.orders(), store.read("signal_events", []) or [])
+
+    def bt_reports() -> list[dict]:
+        out = []
+        for x in report_list():
+            r = reports.read(x["id"], None)
+            if r:
+                out.append(r)
+        return out
+
+    @router.get("/journal")
+    def journal_view():
+        trades = trips()
+        notes = trade_notes()
+        open_keys = {(t["ticker"], t["market"]) for t in trades if t["status"] == "open"}
+        marks = marks_for(open_keys) if open_keys else {}
+        fx = fx_now()["rate"] if any(m == "US" for _, m in open_keys) else 1.0
+        for t in trades:
+            t["note"] = notes.get(t["id"])
+            if t["status"] == "open":
+                px = marks.get((t["ticker"], t["market"]))
+                rate = 1.0 if t["market"] == "KR" else fx
+                t["mark"] = px
+                t["unrealized_krw"] = (px * t["qty_open"] * rate - t["basis_krw"]) if (px and rate) else None
+        return {
+            "progress": jr.progress(book.orders(), now_fn().astimezone(mk.KST).date()),
+            "overall": jr.stats(trades, notes),
+            "weeks": jr.weekly(trades, notes, week_notes()),
+            "trades": list(reversed(trades))[:200],
+            "compare": jr.compare_backtests(trades, bt_reports()),
+            "min_sample": jr.MIN_SAMPLE,
+        }
+
+    @router.put("/journal/trades/{trade_id}/note")
+    def save_note(trade_id: str, body: TradeNoteBody):
+        if trade_id not in {t["id"] for t in trips()}:
+            raise HTTPException(404, "거래를 찾을 수 없어요.")
+        notes = trade_notes()
+        rec = {**body.model_dump(), "updated_at": now_fn().astimezone(mk.KST).isoformat(timespec="seconds")}
+        notes[trade_id] = rec
+        store.write("trade_notes", notes)
+        journal_trades.append_jsonl(rec["updated_at"][:10], {"event": "trade_note", "trade_id": trade_id, **rec})
+        return rec
+
+    @router.put("/journal/weeks/{week}/memo")
+    def save_week_memo(week: str, body: WeekMemoBody):
+        import re as _re
+        if not _re.fullmatch(r"\d{4}-W\d{2}", week):
+            raise HTTPException(400, "주 형식은 2026-W48 처럼 적어요.")
+        wn = week_notes()
+        wn[week] = {"text": body.text.strip(), "updated_at": now_fn().astimezone(mk.KST).isoformat(timespec="seconds")}
+        store.write("week_notes", wn)
+        trades = trips()
+        notes = trade_notes()
+        w = next(x for x in jr.weekly(trades, notes, wn) if x["week"] == week)
+        path = reviews.base_dir / f"{week}.md"
+        path.write_text(jr.review_markdown(w, trades, notes), encoding="utf-8")
+        return {"week": week, "saved": True, "file": f"journal/reviews/{week}.md"}
+
     # ---- 장 전 브리핑 ----
     briefs = Store(briefs_dir or ROOT / "reports" / "briefs")
     now_fn = clock or (lambda: datetime.now(mk.KST))
@@ -636,6 +725,17 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             b = make_brief(market)
             if brief_push_on() and push.subs():
                 push.send_async(b["title"], b["summary"][0], "/#brief")
+        # 토요일 09:00~10:00 주간 복기 알림 (한 주에 한 번)
+        now = now_fn().astimezone(mk.KST)
+        if now.weekday() == 5 and 9 <= now.hour < 10:
+            wk = jr.week_key(now.isoformat())
+            if store.read("review_reminded", "") != wk:
+                store.write("review_reminded", wk)
+                w = next((x for x in jr.weekly(trips(), trade_notes(), {}) if x["week"] == wk), None)
+                body = (f"이번 주 완료 거래 {w['trades']}건 · 손익 {w['total_pnl_krw']:+,.0f}원" if w
+                        else "이번 주 완료 거래가 없어요. 보유 중인 거래 메모를 확인해 보세요.")
+                if brief_push_on() and push.subs():
+                    push.send_async("주간 복기", body, "/#journal")
 
     app.state.scheduled_briefs = scheduled_briefs
 

@@ -229,8 +229,24 @@ def run(s: requests.Session, pin: str) -> None:
               " · ".join(b["summary"]))
     check("브리핑 목록", len(j(s.get(f"{BASE}/api/briefs"))["briefs"]) == 2)
 
+    # ---- 매매 일지 ----
+    held = {r["ticker"]: r["qty"] for r in j(s.get(f"{BASE}/api/orders"))["portfolio"]["rows"]}
+    if held.get("005930"):
+        s.post(f"{BASE}/api/orders", json={"ticker": "005930", "market": "KR", "side": "sell", "qty": held["005930"],
+                                          "memo": "일지 점검용 전량 매도"})
+    jv = j(s.get(f"{BASE}/api/journal"))
+    closed = [t for t in jv["trades"] if t["status"] == "closed"]
+    check("매매 일지 거래 묶기", len(jv["trades"]) >= 2 and closed,
+          f"거래 {len(jv['trades'])}건 (완료 {len(closed)}), 기록 {jv['progress']['days']}일째")
+    if closed:
+        r = s.put(f"{BASE}/api/journal/trades/{closed[0]['id']}/note",
+                  json={"exit_reason": "점검", "followed": "yes", "lesson": "자동 점검"})
+        check("거래 메모 저장", r.ok)
+        wk = j(s.get(f"{BASE}/api/journal"))["weeks"][0]["week"]
+        check("주간 복기 메모 저장", s.put(f"{BASE}/api/journal/weeks/{wk}/memo", json={"text": "점검"}).ok, wk)
+
     # ---- 내보내기·백업·알림 ----
-    for kind, min_rows in [("signals", 2), ("orders", 4), ("requests", 1)]:
+    for kind, min_rows in [("signals", 2), ("orders", 4), ("requests", 1), ("trades", 2)]:
         r = s.get(f"{BASE}/api/export/{kind}.csv")
         data = list(csv.reader(io.StringIO(r.content.decode("utf-8-sig"))))
         check(f"CSV 내보내기 {kind}", r.ok and r.content.startswith(b"\xef\xbb\xbf") and len(data) - 1 >= min_rows,
@@ -257,7 +273,7 @@ def screenshots(pin: str) -> None:
         page.fill("input[type=password]", pin)
         page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
-        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief"], 1):
+        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief", "journal"], 1):
             page.goto(f"{BASE}/#{tab}")
             page.wait_for_timeout(2500)
             page.screenshot(path=str(OUT / f"{i}_{tab.replace('/', '_')}.png"), full_page=True)
