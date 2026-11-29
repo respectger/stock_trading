@@ -103,7 +103,7 @@ const TABS = {
         <span id="wl-note" class="muted small"></span>
         <button class="secondary small-btn" id="wl-refresh">지금 새로고침</button>
       </div>
-      <p class="muted small">무료 공개 데이터라 실시간이 아니며 지연될 수 있어요. 장 상태는 공휴일을 반영하지 않아요.</p>`,
+      <p class="muted small">무료 공개 데이터라 실시간이 아니며 지연될 수 있어요. 장 상태는 거래소 휴장일·조기 마감을 반영해요 (exchange_calendars 기준, 갑자기 정해진 임시 휴장은 늦을 수 있어요).</p>`,
     after: async () => {
       const load = async (force = false) => {
         try {
@@ -998,7 +998,8 @@ function renderOrders(d) {
 
 function renderWatchlist(d) {
   $("#sessions").innerHTML = Object.values(d.sessions).map((s) =>
-    `<span class="pill ${s.state === "open" ? "on" : ""}">${s.market === "KR" ? "국내" : "미국"} ${esc(s.label)}</span>`).join("");
+    `<span class="pill ${s.state === "open" ? "on" : ""}">${s.market === "KR" ? "국내" : "미국"} ${esc(s.label)}${
+      s.next_open ? ` · 다음 개장 ${mdate(s.next_open)}` : ""}${s.holidays_checked === false ? " · 휴장 여부 확인 불가" : ""}</span>`).join("");
   $("#wl-note").textContent = `${d.refresh_minutes}분마다 자동 새로고침`;
   if (!d.items.length) {
     $("#wl").innerHTML = `<p class="muted">관심종목이 없어요. 위의 <b>종목 추가</b>를 눌러 넣어 보세요.</p>`;

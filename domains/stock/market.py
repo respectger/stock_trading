@@ -35,17 +35,28 @@ def normalize(ticker: str, market: str | None = None) -> tuple[str, str]:
 
 
 def session_status(market: str, now: datetime | None = None) -> dict:
-    """정규장 시간 기준 장 상태. 공휴일·임시 휴장은 반영하지 않는다."""
+    """정규장 시간 + 거래소 휴장일·조기 마감 기준 장 상태 (holidays.py, 확인 못 하면 그렇게 표시)."""
+    from domains.stock import holidays as hd
     info = MARKETS[market]
     local = (now or datetime.now(KST)).astimezone(info["tz"])
+    day = hd.day_info(market, local.date(), info["tz"])
     is_weekday = local.weekday() < 5
+    close = day["close"] or info["close"]
     t = local.time()
+    nxt = None
     if not is_weekday:
         state, label = "closed", "주말 휴장"
+    elif day["open"] is False:
+        state, label = "closed", "휴장일"
+        n = hd.next_open_day(market, local.date())
+        nxt = n.isoformat() if n else None
     elif t < info["open"]:
         state, label = "pre", "장 시작 전"
-    elif t < info["close"]:
+    elif t < close:
         state, label = "open", "장중"
     else:
         state, label = "closed", "장 마감"
-    return {"market": market, "state": state, "label": label, "holidays_checked": False}
+    if day["open"] and day["early"] and day["close"]:
+        label += f" (조기 마감 {day['close']:%H:%M})"
+    return {"market": market, "state": state, "label": label, "holidays_checked": day["open"] is not None,
+            "day": hd.label(day), "next_open": nxt, "calendar_source": hd.SOURCE}

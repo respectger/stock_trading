@@ -274,6 +274,11 @@ def run(s: requests.Session, pin: str) -> None:
     names = z.namelist()
     check("백업 zip (비밀 값 제외)", any("watchlist" in n for n in names)
           and not any(x in n for n in names for x in (".env", "session_secret", "vapid", "push_sub")), f"{len(names)}개 파일")
+    # ---- 휴장일 (거래소 달력) ----
+    ses = j(s.get(f"{BASE}/api/watchlist"))["sessions"]
+    check("장 상태에 휴장일 반영", all(v.get("holidays_checked") for v in ses.values()),
+          ", ".join(f"{k} {v['label']} ({v.get('day')})" for k, v in ses.items()))
+
     # ---- 토스 조회 (CI 에는 키가 없음 → 꺼진 상태로 공개 시세 동작) ----
     ts = j(s.get(f"{BASE}/api/toss/status"))
     check("토스 키 없을 때 꺼짐", ts.get("configured") is False, str(ts.get("error") or ""))
