@@ -215,6 +215,25 @@ def run(s: requests.Session, pin: str) -> None:
               f"그냥 보유 {bh['total_return_pct']:+.1f}%, 판단: {bt_['verdict']['title']}")
     check("백테스트 리포트 목록", len(j(s.get(f"{BASE}/api/backtests"))["reports"]) == 2)
 
+    # ---- 여러 종목 한 번에 백테스트 (실제 과거 데이터) ----
+    items = [{"ticker": t, "market": m} for t, m in [("005930", "KR"), ("000660", "KR"), ("AAPL", "US"), ("MSFT", "US")]]
+    r = s.post(f"{BASE}/api/backtest/batch", json={"type": "rsi_below", "value": 35, "stop_pct": 5, "target_pct": 10,
+                                                   "max_days": 20, "years": 5, "items": items})
+    if check("여러 종목 백테스트 4개", r.ok, r.text[:200] if not r.ok else ""):
+        bb = r.json()
+        sm = bb["summary"]
+        check("여러 종목 요약", sm["tested"] == 4 and sm["trades"] == sum(x.get("trades") or 0 for x in bb["rows"]),
+              f"거래 {sm['trades']}건, 건당 평균 {sm['avg_trade_pct'] or 0:+.2f}%, 플러스 {sm['positive_stocks']}/{sm['tested']}, "
+              f"보유보다 나음 {sm['beat_buy_hold']}/{sm['tested']}, 판단: {bb['verdict']['title']}")
+        for x in bb["rows"]:
+            if not x.get("error"):
+                print(f"       {x['name']}: 거래 {x['trades']}건, 총수익 {x['total_return_pct'] or 0:+.1f}%, "
+                      f"그냥 보유 {x['buy_hold_pct'] or 0:+.1f}% ({x['source']}, {x['period']})")
+        check("여러 종목 출처·기준 시점", all(x.get("source") and x.get("fetched_at") for x in bb["rows"] if not x.get("error")))
+        check("여러 종목 리포트 목록", j(s.get(f"{BASE}/api/backtest/batches"))["batches"][0]["id"] == bb["id"])
+        mid = next((x["id"] for x in bb["rows"] if x.get("id")), None)
+        check("여러 종목 → 종목별 상세 열림", bool(mid) and s.get(f"{BASE}/api/backtests/{mid}").ok)
+
     # ---- 장 전 브리핑 (실제 지수·시세) ----
     for m in ("KR", "US"):
         r = s.post(f"{BASE}/api/briefs/{m}")
@@ -279,6 +298,18 @@ def screenshots(pin: str) -> None:
             page.screenshot(path=str(OUT / f"{i}_{tab.replace('/', '_')}.png"), full_page=True)
             wide = page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 1")
             check(f"휴대폰 화면 {tab} (가로 넘침 없음)", not wide)
+        # 여러 종목 백테스트 결과 화면
+        page.goto(f"{BASE}/#backtest")
+        page.wait_for_timeout(2500)
+        link = page.locator("a[data-batch]").first
+        if link.count():
+            link.click()
+            page.wait_for_timeout(1500)
+            page.screenshot(path=str(OUT / "9_backtest_batch.png"), full_page=True)
+            wide = page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 1")
+            check("휴대폰 화면 여러 종목 백테스트 (가로 넘침 없음)", not wide)
+        else:
+            check("휴대폰 화면 여러 종목 백테스트", False, "지난 리포트에 묶음 결과가 없음")
         b.close()
 
 
