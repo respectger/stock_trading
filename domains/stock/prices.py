@@ -79,6 +79,26 @@ def _find_sector(obj, depth: int = 0) -> str | None:
     return None
 
 
+def sec_user_agent() -> str | None:
+    """SEC 요청 User-Agent (SEC는 연락처를 요구). .env SEC_CONTACT_EMAIL 우선, 없으면 SEC_USER_AGENT."""
+    from core.config import get_secret
+    email = get_secret("SEC_CONTACT_EMAIL").strip()
+    if email and "@" in email and "example.com" not in email:
+        return f"stock_trading-personal {email}"
+    ua = get_secret("SEC_USER_AGENT").strip().strip('"')
+    if ua and "@" in ua and "example.com" not in ua:
+        return ua
+    return None
+
+
+def _dart_error(r) -> str:
+    try:
+        b = r.json()
+        return f"DART 응답 {b.get('status')}: {str(b.get('message'))[:80]}"
+    except Exception:
+        return "DART 고유번호 파일을 받지 못했어요"
+
+
 def _find_key(obj, key: str, depth: int = 0):
     """JSON 안에서 key(소문자 비교)의 첫 문자열/숫자 값을 찾는다."""
     if depth > 6:
@@ -286,6 +306,109 @@ class PublicProvider:
                 raise
             self.cache.write(key, {"date": today, "table": table})
             return table
+
+    # ---- 공시·실적 일정 (DART / SEC EDGAR). 키·연락처는 .env 에서만 읽고 출력하지 않는다 ----
+    def _dart_corp_code(self, ticker: str, key: str) -> str | None:
+        """종목코드 → DART 고유번호. 전체 표(zip)를 7일에 한 번 받아 상장사만 저장."""
+        with self._listing_lock:
+            cached = self.cache.read("dart_corp_codes", None)
+            fresh = cached and time.time() - cached.get("ts", 0) < 7 * 86400
+            if not fresh:
+                import io
+                import zipfile
+                import xml.etree.ElementTree as ET
+                import requests
+                r = requests.get("https://opendart.fss.or.kr/api/corpCode.xml", params={"crtfc_key": key}, timeout=30)
+                r.raise_for_status()
+                if not r.content.startswith(b"PK"):
+                    raise ValueError(_dart_error(r))
+                with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+                    root = ET.fromstring(z.read(z.namelist()[0]))
+                table = {}
+                for el in root.iter("list"):
+                    sc = (el.findtext("stock_code") or "").strip()
+                    if sc:
+                        table[sc] = (el.findtext("corp_code") or "").strip()
+                cached = {"ts": time.time(), "table": table}
+                self.cache.write("dart_corp_codes", cached)
+            return cached["table"].get(ticker)
+
+    def _sec_cik(self, ticker: str, ua: str) -> str | None:
+        with self._listing_lock:
+            cached = self.cache.read("sec_tickers", None)
+            if not cached or time.time() - cached.get("ts", 0) > 7 * 86400:
+                import requests
+                r = requests.get("https://www.sec.gov/files/company_tickers.json", timeout=15,
+                                 headers={"User-Agent": ua})
+                r.raise_for_status()
+                table = {str(v["ticker"]).upper().replace(".", "-"): str(v["cik_str"]) for v in r.json().values()}
+                cached = {"ts": time.time(), "table": table}
+                self.cache.write("sec_tickers", cached)
+            return cached["table"].get(ticker.upper())
+
+    def disclosures(self, ticker: str, market: str, days: int = 90) -> dict:
+        """최근 공시 목록 (공통 모양). 키가 없으면 KeyError('키 없음 ...')."""
+        import requests
+        from core.config import get_secret
+        from domains.stock import disclosures as ds
+        if market == "KR":
+            key = get_secret("DART_API_KEY")
+            if not key:
+                raise KeyError("DART_API_KEY 없음 (.env에 넣으면 켜져요)")
+            try:
+                return self._dart_list(ticker, key, days)
+            except requests.RequestException as exc:
+                # 오류 문장에 요청 주소(키 포함)가 들어가므로 종류만 남긴다
+                code = getattr(getattr(exc, "response", None), "status_code", None)
+                raise ValueError(f"DART 연결 실패 ({type(exc).__name__}{f' HTTP {code}' if code else ''})") from None
+        return self._sec_list(ticker, days)
+
+    def _dart_list(self, ticker: str, key: str, days: int) -> dict:
+        import requests
+        from domains.stock import disclosures as ds
+        corp = self._dart_corp_code(ticker, key)
+        if not corp:
+            return {"items": [], "source": ds.SOURCE["KR"], "note": "DART 고유번호를 찾지 못했어요"}
+        today = datetime.now(KST).date()
+        r = requests.get("https://opendart.fss.or.kr/api/list.json", timeout=15, params={
+            "crtfc_key": key, "corp_code": corp, "bgn_de": (today - timedelta(days=days)).strftime("%Y%m%d"),
+            "end_de": today.strftime("%Y%m%d"), "page_count": 100})
+        r.raise_for_status()
+        body = r.json()
+        if body.get("status") == "013":           # 조회된 데이터 없음
+            return {"items": [], "source": ds.SOURCE["KR"]}
+        if body.get("status") != "000":
+            raise ValueError(f"DART 응답 {body.get('status')}: {str(body.get('message'))[:80]}")
+        return {"items": ds.normalize_kr(body.get("list") or []), "source": ds.SOURCE["KR"]}
+
+    def _sec_list(self, ticker: str, days: int) -> dict:
+        import requests
+        from domains.stock import disclosures as ds
+        ua = sec_user_agent()
+        if not ua:
+            raise KeyError("SEC_CONTACT_EMAIL 없음 (.env에 넣으면 켜져요)")
+        cik = self._sec_cik(ticker, ua)
+        if not cik:
+            return {"items": [], "source": ds.SOURCE["US"], "note": "SEC CIK를 찾지 못했어요"}
+        r = requests.get(f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json", timeout=15,
+                         headers={"User-Agent": ua})
+        r.raise_for_status()
+        since = (datetime.now(KST).date() - timedelta(days=days)).isoformat()
+        items = [x for x in ds.normalize_us(r.json(), cik) if x["date"] >= since]
+        return {"items": items, "source": ds.SOURCE["US"]}
+
+    @staticmethod
+    def earnings_date(ticker: str, market: str) -> str | None:
+        """다음 실적 발표 예정일. 미국만 (yfinance 일정, 보조 출처). 국내는 공개 일정 출처가 없어 None."""
+        if market != "US":
+            return None
+        import yfinance as yf
+        cal = yf.Ticker(ticker).calendar
+        ds_ = (cal or {}).get("Earnings Date") if isinstance(cal, dict) else None
+        if not ds_:
+            return None
+        first = ds_[0] if isinstance(ds_, (list, tuple)) else ds_
+        return str(first)[:10]
 
     def flows(self, ticker: str, market: str) -> list[dict]:
         """국내 종목 투자자별 일별 순매수 원본 행 (네이버 증권 모바일). 미국은 빈 목록."""

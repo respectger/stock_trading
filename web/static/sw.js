@@ -1,6 +1,6 @@
 // 홈 화면 앱 설치용 최소 서비스 워커.
 // 시세 데이터는 캐시하지 않는다(항상 서버에서 새로 받음). 화면 파일만 오프라인 대비로 보관.
-const CACHE = "st-shell-v20";
+const CACHE = "st-shell-v21";
 const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/icon.svg"];
 
 self.addEventListener("install", (e) => {

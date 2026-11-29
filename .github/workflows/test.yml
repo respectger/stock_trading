@@ -58,6 +58,9 @@ jobs:
       - run: python scripts/e2e_live.py
         env:
           PYTHONIOENCODING: utf-8
+          # 넣어 두면 공시(DART·SEC)도 실데이터로 점검. 없으면 '키 없음 안내'만 확인 (값은 로그에 안 나옴)
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

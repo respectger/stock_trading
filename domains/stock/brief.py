@@ -65,7 +65,7 @@ def stock_stats(bars: list[dict]) -> dict:
 
 def build(market: str, now: datetime, *, watch: list[dict], quotes: dict, bars: dict, indexes: dict,
           fx: dict | None, rules: list[dict], events: list[dict], portfolio: dict, orders: list[dict],
-          order_settings: dict, orders_today: int) -> dict:
+          order_settings: dict, orders_today: int, disclosures: dict | None = None) -> dict:
     """quotes/bars 키는 (ticker, market). indexes 키는 지수 코드 → PriceService 결과(+bars)."""
     local = now.astimezone(MARKETS[market]["tz"])
     if local.weekday() >= 5:
@@ -149,7 +149,30 @@ def build(market: str, now: datetime, *, watch: list[dict], quotes: dict, bars: 
          "ok": not order_settings.get("kill_switch")},
     ]
 
+    # 관심종목 공시 (최근 3일) + 실적 발표 임박. disclosures 키는 (ticker, market) → routes.disclosures_for 결과
+    disc_rows, disc_missing = [], []
+    since3 = (now.astimezone(KST).date() - timedelta(days=3)).isoformat()
+    for s_ in stocks:
+        d = (disclosures or {}).get((s_["ticker"], s_["market"]))
+        if d is None:
+            continue
+        if not d.get("ok"):
+            disc_missing.append(s_["name"])
+            continue
+        for x in d.get("items") or []:
+            if x["date"] >= since3:
+                disc_rows.append({"name": s_["name"], "ticker": s_["ticker"], **{k: x.get(k) for k in
+                                  ("date", "title", "kind", "level", "url")}, "source": d.get("source")})
+        a = d.get("assess") or {}
+        if a.get("days_to_earnings") is not None and 0 <= a["days_to_earnings"] <= 7:
+            disc_rows.append({"name": s_["name"], "ticker": s_["ticker"], "date": a["earnings_date"],
+                              "title": f"실적 발표 예정 (D-{a['days_to_earnings']})", "kind": "실적", "level": "info",
+                              "url": None, "source": "yfinance 일정 (보조 출처)"})
+
     summary = []
+    risky = [r for r in disc_rows if r["level"] in ("block", "warn")]
+    if risky:
+        summary.append("주의 공시: " + ", ".join(f"{r['name']} {r['title'][:20]}" for r in risky[:3]))
     big = [s for s in stocks if s.get("change_pct") is not None and abs(s["change_pct"]) >= BIG_MOVE_PCT]
     if big:
         summary.append("큰 변동: " + ", ".join(f"{s['name']} {s['change_pct']:+.1f}%" for s in big[:3]))
@@ -178,6 +201,7 @@ def build(market: str, now: datetime, *, watch: list[dict], quotes: dict, bars: 
                    "detail": r.get("detail"), "bar_date": r.get("bar_date")} for r in my_rules],
         "events": [{"at": e["at"], "name": e["name"], "rule": e["rule"], "detail": e["detail"]} for e in recent],
         "risk": risk_rows, "disclaimer": DISCLAIMER,
+        "disclosures": disc_rows, "disclosures_missing": disc_missing,
     }
 
 
@@ -218,6 +242,16 @@ def to_markdown(b: dict) -> str:
         L.append(f"| {s['name']} ({s['ticker']}) | {_num(s.get('close'), s['currency'])} | {_sp(s.get('change_pct'))} | "
                  f"{_sp(s.get('ret5_pct'))} | {_sp(s.get('ret20_pct'))} | {vr} | {r} | {ma} | "
                  f"{_sp(s.get('from_high_pct'))} | {s.get('bar_date') or '확인 불가'} |")
+    if b.get("disclosures") is not None:
+        L += ["", "## 3-1. 관심종목 공시 (최근 3일)·실적 일정", "| 종목 | 날짜 | 공시 | 분류 | 출처 |", "|---|---|---|---|---|"]
+        lv = {"block": "심각", "warn": "주의", "info": ""}
+        rows_ = b["disclosures"] or []
+        L += [f"| {r['name']} | {r['date']} | {r['title']} | {r['kind']} {lv.get(r['level'], '')} | {r['source']} |"
+              for r in rows_]
+        if not rows_:
+            L.append("| - | - | 최근 3일 공시 없음 | - | - |")
+        if b.get("disclosures_missing"):
+            L.append(f"| {', '.join(b['disclosures_missing'][:4])} | - | 공시 확인 불가 (키·연결) | - | - |")
     if b["holdings"]:
         L += ["", "## 4. 모의 보유 종목", "| 종목 | 수량 | 평균단가 | 현재가 | 손익 | 비중 | 손절 / 목표 | 근접 |",
               "|---|---|---|---|---|---|---|---|"]

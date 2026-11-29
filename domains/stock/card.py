@@ -37,7 +37,7 @@ def rr_after_costs(entry: float, stop: float, target: float, buy_cost_pct: float
 
 def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: int = 1,
           buy_cost_pct: float = 0.0, sell_cost_pct: float = 0.0, source: str | None = None,
-          stale: bool = False, intraday: bool = False,
+          stale: bool = False, intraday: bool = False, disclosure: dict | None = None,
           size_fn: Callable[[float, float, float], dict] | None = None) -> dict:
     st = STYLES.get(style) or STYLES["swing"]
     a = atr(bars, 14)
@@ -93,6 +93,19 @@ def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: 
         limits.append("가격을 새로 못 받아 이전 값으로 계산했어요")
     if intraday:
         limits.append("장중이라 오늘 봉이 아직 바뀌는 중이에요 (마감 후 다시 확인)")
+
+    # 공시·실적 일정 (disclosures.assess 결과). 심각한 공시는 매매 안 함, 주의 공시·실적 임박은 경고
+    if disclosure is not None:
+        da = disclosure.get("assess") if disclosure.get("ok") else None
+        if da:
+            reasons.extend(f"심각한 공시: {x}" for x in da.get("block") or [])
+            if da.get("warn"):
+                limits.append("주의 공시 (최근 2주): " + "; ".join(da["warn"]))
+                if conf != "낮음":
+                    conf, conf_why = "낮음", "최근 2주 안에 주의 공시가 있어 낮춤. " + conf_why
+            limits.extend(da.get("notes") or [])
+        else:
+            limits.append(str(disclosure.get("text") or "공시 확인 불가"))
 
     size = None
     if size_fn is not None and not reasons:

@@ -21,6 +21,7 @@ from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
 from domains.stock import finder
+from domains.stock import disclosures as disc_mod
 from domains.stock import flows as flows_mod
 from domains.stock.sector import SOURCES as SECTOR_SOURCES, SectorService
 from domains.stock import card as card_mod
@@ -322,7 +323,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         return {**view(it, res), "bars": bars[-120:], "session": mk.session_status(it["market"]),
                 "rules": rules, "ma20": ma[20], "ma60": ma[60], "cards": cards,
                 "sector": sectors.get(it["ticker"], it["market"]), "strength": strength(it["market"], bars),
-                "flows": flows_for(it["ticker"], it["market"])}
+                "flows": flows_for(it["ticker"], it["market"]),
+                "disclosures": disclosures_for(it["ticker"], it["market"])}
 
     def flows_for(ticker: str, market: str) -> dict:
         """외국인·기관 순매수 (국내만). 1시간 캐시. 실패하면 이전 값 또는 '확인 불가'."""
@@ -350,6 +352,44 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             return {"ok": False, "text": f"수급 확인 불가 ({msg})", "source": flows_mod.SOURCE}
         cache.write(key, {"ts": now, "out": out})
         return out
+
+    def disclosures_for(ticker: str, market: str, style: str = "swing") -> dict:
+        """최근 90일 공시 + 실적 일정 (DART / SEC EDGAR). 1시간 캐시. 키 없으면 '확인 불가'."""
+        fn = getattr(prices.provider, "disclosures", None)
+        if fn is None:
+            return {"ok": False, "text": "공시 확인 불가 (제공자 미지원)", "source": None}
+        key = f"disc_{market}_{ticker}"
+        cached = cache.read(key, None)
+        now = time.time()
+        today = now_fn().astimezone(mk.KST).date()
+        if cached and now - cached["ts"] < 3600:
+            out = cached["out"]
+        else:
+            try:
+                got = fn(ticker, market)
+                ed = None
+                efn = getattr(prices.provider, "earnings_date", None)
+                if efn is not None:
+                    try:
+                        ed = efn(ticker, market)
+                    except Exception:
+                        ed = None
+                out = {"ok": True, "items": (got.get("items") or [])[:30], "source": got.get("source"),
+                       "note": got.get("note"), "earnings_date": ed,
+                       "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+            except KeyError as exc:
+                return {"ok": False, "missing_key": True, "source": disc_mod.SOURCE.get(market),
+                        "text": f"공시 확인 불가 ({str(exc).strip(chr(39))})"}
+            except Exception as exc:
+                msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
+                if cached:
+                    out = {**cached["out"], "stale": True, "error": msg}
+                else:
+                    return {"ok": False, "text": f"공시 확인 불가 ({msg})", "source": disc_mod.SOURCE.get(market)}
+            else:
+                cache.write(key, {"ts": now, "out": out})
+        a = disc_mod.assess(out["items"], today, earnings_date=out.get("earnings_date"), style=style)
+        return {**out, "assess": a, "text": disc_mod.describe(a)}
 
     def strength(market: str, bars: list[dict]) -> dict | None:
         """지수 대비 상대강도 (20·60일 수익률 차이, %p). 지수: 국내 코스피, 미국 S&P 500."""
@@ -560,6 +600,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         return card_mod.build(bars, mk.MARKETS[market]["currency"], style, conditions=conditions,
                               buy_cost_pct=buy_c, sell_cost_pct=sell_c, source=(q or {}).get("source"),
                               stale=bool((q or {}).get("stale")), intraday=intraday,
+                              disclosure=disclosures_for(ticker, market, style),
                               size_fn=lambda e, st_, tg: risk_check(ticker, market, e, st_, tg))
 
     signals.card_fn = lambda r, bars, q: make_card(r["ticker"], r["market"], bars, r.get("style") or "swing",
@@ -993,7 +1034,9 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             b = brief_mod.build(market, now_fn(), watch=watch, quotes=quotes, bars=bars_, indexes=idx, fx=fx,
                                 rules=signals.evaluate_all(names()), events=signals.events(200), portfolio=pf,
                                 orders=book.orders(), order_settings=orders_svc.settings(),
-                                orders_today=orders_svc._orders_today())
+                                orders_today=orders_svc._orders_today(),
+                                disclosures={(w["ticker"], w["market"]): disclosures_for(w["ticker"], w["market"])
+                                             for w in watch if w["market"] in brief_mod.STOCK_MARKETS[market]})
             briefs.write(b["id"], b)
             md = briefs.base_dir / f"{b['id']}.md"
             md.write_text(brief_mod.to_markdown(b), encoding="utf-8")

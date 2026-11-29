@@ -345,6 +345,24 @@ def run(s: requests.Session, pin: str) -> None:
     check("수급 KR:005930 (외국인·기관 20일)", bool(fl.get("ok")), (fl.get("text") or "") + raw_keys)
     rs_ = j(s.post(f"{BASE}/api/risk/size", json={"ticker": "005930", "market": "KR", "stop": 150000, "target": 230000}))
     check("리스크 점검 섹터 30% 실제 계산", any(c_["name"] == "섹터 비중" for c_ in rs_.get("checks", [])), rs_.get("sector", ""))
+    # ---- 공시·실적 일정 (DART / SEC EDGAR). 키가 없으면 '확인 불가'로 안내되는지만 본다 ----
+    for m_, t_, env_ in (("KR", "005930", "DART_API_KEY"), ("US", "AAPL", "SEC_CONTACT_EMAIL")):
+        raw_ = s.get(f"{BASE}/api/stocks/{m_}/{t_}")
+        dc = (j(raw_).get("disclosures") or {})
+        secret_ = os.environ.get(env_, "")
+        if secret_ and secret_ in raw_.text:
+            check(f"공시 {m_}:{t_} 응답에 비밀 값 없음", False, "응답에 키/연락처가 그대로 들어 있어요")
+        if not secret_:
+            check(f"공시 {m_}:{t_} (키 없음 안내)", not dc.get("ok") and bool(dc.get("missing_key")),
+                  f"{dc.get('text')} · CI에서 실데이터로 보려면 GitHub 저장소 Secrets에 {env_}")
+            continue
+        items_ = dc.get("items") or []
+        check(f"공시 {m_}:{t_} (실데이터)", bool(dc.get("ok")),
+              f"{len(items_)}건, 최근 {items_[0]['date'] + ' ' + items_[0]['title'][:30] if items_ else '없음'} · "
+              f"{dc.get('text')} · 출처 {dc.get('source')}" + (f" · 다음 실적 {dc.get('earnings_date')}" if dc.get("earnings_date") else ""))
+        card_ = ((j(s.get(f"{BASE}/api/stocks/{m_}/{t_}")).get("cards") or {}).get("swing") or {})
+        check(f"신호 카드에 공시 반영 {m_}:{t_}", bool(dc.get("ok")) and bool(card_.get("data_limits")),
+              f"{card_.get('decision')} · 한계 {len(card_.get('data_limits') or [])}개")
     # ---- 시장 스크리닝 (실제 종목 목록 + 일봉) ----
     for m in ("KR", "US"):
         sr = s.post(f"{BASE}/api/screen", json={"market": m, "scan_n": 10}, timeout=300)
