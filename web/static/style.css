@@ -98,3 +98,4 @@ button.danger { color: var(--error); border-color: var(--error); }
 .field { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 8px; margin: 8px 0; }
 .two > *, .seg > *, .field > * { min-width: 0; }
 .seg label { position: relative; }
+.killon { background: var(--error); color: #fff; }

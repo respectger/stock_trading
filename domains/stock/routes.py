@@ -14,6 +14,7 @@ from domains.stock import market as mk
 from domains.stock import conditions as cond
 from domains.stock import mock
 from domains.stock import risk
+from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
 from domains.stock.signals import SignalService
 
@@ -51,6 +52,20 @@ class OrderBody(BaseModel):
     target: float | None = None  # 목표가 (선택)
 
 
+class PinBody(BaseModel):
+    pin: str = Field(default="", max_length=32)
+
+
+class KillBody(BaseModel):
+    on: bool
+    pin: str = Field(default="", max_length=32)
+
+
+class OrderSettingsBody(BaseModel):
+    whitelist: list[str] = Field(default_factory=list, max_length=50)
+    max_orders_per_day: int = 3
+
+
 class SizeBody(BaseModel):
     ticker: str = Field(max_length=12)
     market: str = Field(max_length=4)
@@ -83,6 +98,9 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     app.state.signals = signals
     book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"))
     app.state.book = book
+    orders_svc = OrderService(store, Store(orders_dir or ROOT / "journal" / "orders"), book,
+                              verify_pin=lambda pin: app.state.auth.check_pin(pin))
+    app.state.order_service = orders_svc
     router = APIRouter(prefix="/api")
 
     def load() -> list[dict]:
@@ -337,6 +355,56 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         res["price_source"] = q.get("source") if body.entry is None else "직접 입력"
         res["price_at"] = q.get("fetched_at") if body.entry is None else None
         return res
+
+    # ---- 승인 주문 (모의 모드) ----
+    @router.get("/order-requests")
+    def list_requests():
+        return {"requests": orders_svc.requests(), "settings": orders_svc.settings()}
+
+    @router.post("/order-requests")
+    def create_request(body: OrderBody):
+        order, _ = make_order(body)
+        risk_res = None
+        if order["side"] == "buy" and body.stop and body.target:
+            risk_res = risk_check(order["ticker"], order["market"], order["price"], body.stop, body.target)
+        try:
+            mock.ledger(book.orders() + [order], book.settings()["mock_capital_krw"])
+            return orders_svc.create(order, risk_res)
+        except (OrderBlocked, mock.OrderError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/order-requests/{req_id}/approve")
+    def approve_request(req_id: str, body: PinBody):
+        if app.state.auth.locked_seconds():
+            raise HTTPException(429, "PIN을 너무 많이 틀렸어요. 잠시 후 다시 시도하세요.")
+        try:
+            return orders_svc.approve(req_id, body.pin, recheck=lambda o: risk_check(
+                o["ticker"], o["market"], o["price"], o["stop"], o["target"]))
+        except KeyError:
+            raise HTTPException(404, "요청을 찾을 수 없어요.")
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/order-requests/{req_id}/reject")
+    def reject_request(req_id: str):
+        try:
+            return orders_svc.reject(req_id)
+        except KeyError:
+            raise HTTPException(404, "요청을 찾을 수 없어요.")
+
+    @router.post("/kill-switch")
+    def kill_switch(body: KillBody):
+        try:
+            return orders_svc.set_kill_switch(body.on, body.pin)
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.put("/order-settings")
+    def order_settings(body: OrderSettingsBody):
+        try:
+            return orders_svc.update_settings(body.whitelist, body.max_orders_per_day)
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
 
     @router.post("/orders")
     def record(body: OrderBody):

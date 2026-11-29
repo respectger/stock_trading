@@ -221,6 +221,11 @@ const TABS = {
     title: "모의 주문",
     render: () => `
       <div class="mockbar">모의 주문 · 실제 주문은 나가지 않아요</div>
+      <div class="card" id="approve-card">
+        <div class="rule-top"><h2>승인 주문 (모의 모드)</h2><button class="small-btn" id="kill">-</button></div>
+        <div id="reqs"><p class="muted small">불러오는 중…</p></div>
+        <p class="muted small">요청 → PIN으로 승인 → 모의 체결. 한도 초과·화이트리스트 밖·하루 횟수 초과는 막혀요. 요청은 5분 뒤 만료돼요.</p>
+      </div>
       <div class="card" id="pf"><p class="muted">불러오는 중…</p></div>
       <details class="card" id="order-card">
         <summary>모의 주문 입력</summary>
@@ -257,8 +262,43 @@ const TABS = {
           return d;
         } catch (err) { $("#pf").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
       };
+      const loadReqs = async () => {
+        try { renderRequests(await api("/api/order-requests")); }
+        catch (err) { $("#reqs").innerHTML = `<p class="error small">${esc(err.message)}</p>`; }
+      };
       const d = await load();
+      await loadReqs();
       if (!d) return;
+      $("#kill").addEventListener("click", async () => {
+        const on = $("#kill").dataset.on !== "1";
+        let pin = "";
+        if (!on) {
+          pin = $("#kill-pin") ? $("#kill-pin").value : "";
+          if (!pin) {
+            $("#reqs").insertAdjacentHTML("afterbegin", `<div class="two" id="kill-box"><input id="kill-pin" type="password" inputmode="numeric" placeholder="끄려면 PIN"><span class="muted small">PIN 입력 후 다시 누르세요</span></div>`);
+            $("#kill-pin").focus();
+            return;
+          }
+        }
+        try { await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ on, pin }) }); }
+        catch (err) { alertInline(err.message); }
+        await loadReqs();
+      });
+      $("#reqs").addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-req]");
+        if (!btn) return;
+        const id = btn.dataset.req;
+        try {
+          if (btn.dataset.act === "approve") {
+            const pin = document.querySelector(`#pin-${id}`).value;
+            if (!pin) { alertInline("승인하려면 PIN을 입력하세요."); return; }
+            await api(`/api/order-requests/${id}/approve`, { method: "POST", body: JSON.stringify({ pin }) });
+          } else {
+            await api(`/api/order-requests/${id}/reject`, { method: "POST" });
+          }
+        } catch (err) { alertInline(err.message); }
+        await loadReqs(); await load();
+      });
       const sel = $("#o-stock");
       sel.innerHTML = d.stocks.length
         ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
@@ -306,8 +346,18 @@ const TABS = {
               ${pv.warnings.map((w) => `<p class="warnbox">⚠ ${esc(w)}</p>`).join("")}
               <div class="two"><button type="button" class="secondary" id="o-cancel">취소</button>
                 <button type="button" id="o-save">모의 기록하기</button></div>
+              <button type="button" class="secondary" id="o-request">승인 주문으로 요청 (PIN 승인 필요)</button>
             </div>`;
           $("#o-cancel").onclick = () => { pending = null; $("#o-preview").innerHTML = ""; };
+          $("#o-request").onclick = async () => {
+            if (!pending) return;
+            try {
+              await api("/api/order-requests", { method: "POST", body: JSON.stringify(pending) });
+              pending = null; $("#o-preview").innerHTML = ""; $("#o-sizebox").innerHTML = "";
+              await loadReqs();
+              $("#approve-card").scrollIntoView({ behavior: "smooth" });
+            } catch (err) { $("#o-msg").textContent = err.message; }
+          };
           $("#o-save").onclick = async () => {
             if (!pending) return;
             $("#o-save").disabled = true;
@@ -360,11 +410,31 @@ const TABS = {
         <button type="submit">저장</button>
         <p id="m-msg" class="muted small"></p>
       </form>
+      <form class="card" id="os-form">
+        <h2>승인 주문 안전장치</h2>
+        <label class="field"><span>화이트리스트</span><input id="os-wl" placeholder="KR:005930, US:AAPL"></label>
+        <label class="field"><span>하루 주문 횟수</span><input id="os-n" type="number" min="1" max="20" step="1" inputmode="numeric"></label>
+        <p class="muted small">화이트리스트에 있는 종목만 승인 주문을 요청할 수 있어요. 지금은 모의 모드만 있어요.</p>
+        <button type="submit">저장</button>
+        <p id="os-msg" class="muted small"></p>
+      </form>
       <button class="secondary" id="logout">로그아웃</button>`,
     after: async () => {
       $("#logout").addEventListener("click", async () => {
         await api("/api/logout", { method: "POST" });
         showLogin();
+      });
+      api("/api/order-requests").then((d) => {
+        $("#os-wl").value = d.settings.whitelist.join(", ");
+        $("#os-n").value = d.settings.max_orders_per_day;
+      }).catch(() => {});
+      $("#os-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await api("/api/order-settings", { method: "PUT", body: JSON.stringify({
+            whitelist: $("#os-wl").value.split(/[,\s]+/).filter(Boolean), max_orders_per_day: Number($("#os-n").value) }) });
+          $("#os-msg").textContent = "저장했어요.";
+        } catch (err) { $("#os-msg").textContent = err.message; }
       });
       $("#mock-form").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -447,6 +517,34 @@ function riskBox(r) {
       ${r.blocked.map((w) => `<p class="warnbox">⛔ ${esc(w)}</p>`).join("")}
       <p class="muted small">${esc(r.note)}</p>
     </div>`;
+}
+
+// ---- 승인 주문 표시 ----
+const REQ_STATUS = { pending: "승인 대기", filled_mock: "모의 체결", rejected: "거절", expired: "만료", blocked: "차단", cancelled: "취소" };
+function renderRequests(d) {
+  const s = d.settings;
+  const kill = $("#kill");
+  kill.dataset.on = s.kill_switch ? "1" : "0";
+  kill.textContent = s.kill_switch ? "주문 중지됨 · 해제" : "긴급 중지";
+  kill.className = `small-btn nowrap ${s.kill_switch ? "killon" : "secondary danger"}`;
+  const head = `<p class="muted small">화이트리스트: ${s.whitelist.length ? s.whitelist.map(esc).join(", ") : "없음 (설정에서 추가)"} · 하루 ${s.max_orders_per_day}회</p>`;
+  const rows = d.requests.slice(0, 10).map((r) => {
+    const o = r.order;
+    const pendingUi = r.status === "pending" ? `
+      <div class="two"><input id="pin-${r.id}" type="password" inputmode="numeric" placeholder="PIN">
+        <button class="small-btn" data-req="${r.id}" data-act="approve">승인</button></div>
+      <button class="secondary small-btn" data-req="${r.id}" data-act="reject">거절</button>
+      <span class="muted small">만료 ${hhmm(r.expires_at)}</span>` : "";
+    return `
+      <div class="rule">
+        <div class="rule-top"><div><b class="${o.side === "buy" ? "up" : "down"}">${o.side === "buy" ? "매수" : "매도"}</b> ${esc(o.name)}
+          ${o.qty.toLocaleString("ko-KR")}주 × ${fmtPrice(o.price, o.currency)}</div>
+          <span class="pill ${r.status === "pending" ? "on" : r.status === "filled_mock" ? "" : "warnpill"}">${REQ_STATUS[r.status] || r.status}</span></div>
+        <div class="muted small">${r.created_at.slice(5, 16).replace("T", " ")}${o.stop ? ` · 손절 ${fmtPrice(o.stop, o.currency)} · 목표 ${fmtPrice(o.target, o.currency)}` : ""}${r.risk ? ` · R:R ${r.risk.rr.toFixed(2)}` : ""}${r.reason ? ` · ${esc(r.reason)}` : ""}</div>
+        ${pendingUi}
+      </div>`;
+  }).join("");
+  $("#reqs").innerHTML = head + (rows || `<p class="muted small">요청이 없어요. 아래 모의 주문 입력에서 <b>승인 주문으로 요청</b>을 누르세요.</p>`);
 }
 
 // ---- 모의 주문 표시 ----
