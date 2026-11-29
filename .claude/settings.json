@@ -15,8 +15,7 @@
       "Bash(curl*-X PUT*)",
       "Bash(curl*-X PATCH*)",
       "Bash(curl*-X DELETE*)",
-      "Bash(curl*--data*)",
-      "Bash(git push*)"
+      "Bash(curl*--data*)"
     ],
     "ask": [
       "Bash(pip install*)",
