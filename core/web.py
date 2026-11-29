@@ -16,7 +16,7 @@ from core.store import Store
 
 STATIC_DIR = ROOT / "web" / "static"
 KST = ZoneInfo("Asia/Seoul")
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 # 로그인 없이 열 수 있는 API
 PUBLIC_API = {"/api/health", "/api/login", "/api/logout", "/api/session"}

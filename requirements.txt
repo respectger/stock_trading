@@ -9,3 +9,5 @@ cryptography>=42
 pandas>=2.0
 finance-datareader>=0.9.90
 yfinance>=0.2.50
+# Exchange holidays (KRX, NYSE)
+exchange_calendars>=4.5

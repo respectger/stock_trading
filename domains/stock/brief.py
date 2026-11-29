@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, time, timedelta
 
+from domains.stock import holidays as hd
 from domains.stock import risk
 from domains.stock.indicators import rsi, sma
 from domains.stock.market import KST, MARKETS
@@ -26,6 +27,8 @@ def due(market: str, now: datetime) -> str | None:
     """지금이 브리핑 만들 시간이면 그 시장 현지 날짜(YYYY-MM-DD)를 돌려준다."""
     local = now.astimezone(MARKETS[market]["tz"])
     if local.weekday() >= 5:
+        return None
+    if hd.day_info(market, local.date())["open"] is False:     # 거래소 휴장일엔 만들지 않음 (모르면 만든다)
         return None
     start = local.replace(hour=BRIEF_TIME.hour, minute=BRIEF_TIME.minute, second=0, microsecond=0)
     return local.date().isoformat() if start <= local < start + WINDOW else None
@@ -65,7 +68,12 @@ def build(market: str, now: datetime, *, watch: list[dict], quotes: dict, bars: 
           order_settings: dict, orders_today: int) -> dict:
     """quotes/bars 키는 (ticker, market). indexes 키는 지수 코드 → PriceService 결과(+bars)."""
     local = now.astimezone(MARKETS[market]["tz"])
-    session_note = "주말 휴장" if local.weekday() >= 5 else "평일 (공휴일·임시 휴장은 확인 불가)"
+    if local.weekday() >= 5:
+        session_note = "주말 휴장"
+    else:
+        day = hd.day_info(market, local.date(), MARKETS[market]["tz"])
+        session_note = f"{hd.label(day)} (출처 {hd.SOURCE}"
+        session_note += ", 갑자기 정해진 임시 휴장은 늦게 반영될 수 있음)" if day["open"] is not None else ")"
 
     idx_rows = []
     for code in INDEX_SETS[market]:
