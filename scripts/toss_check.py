@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from domains.stock.toss_client import TossError, TossReadClient  # noqa: E402
+from domains.stock.toss_live import TossLive, _list, _pick, field_names  # noqa: E402
 
 
 def step(name, fn):
@@ -41,9 +42,32 @@ def main() -> int:
             f"{p.get('symbol')} {p.get('lastPrice')} {p.get('currency')}" for p in c.prices(["005930", "AAPL"]))),
         step("환율 USD/KRW", lambda: f"{c.exchange_rate().get('rate')} (참고 환율)"),
         step("계좌 목록", lambda: f"{_count(c.accounts())}개 (번호는 표시하지 않음)"),
+        step("계좌 응답 필드 이름 (값은 표시 안 함)", lambda: ", ".join(field_names(c.accounts())) or "없음"),
+        step("보유 응답 필드 이름 (값은 표시 안 함)", lambda: _holding_fields(c)),
+        step("앱 형식으로 읽기", lambda: _app_view()),
     ]
     print("결과:", "모두 성공" if all(results) else "일부 실패 (위 메시지를 알려주세요)")
     return 0 if all(results) else 1
+
+
+def _holding_fields(c) -> str:
+    accs = _list(c.accounts())
+    seq = next((_pick(a, "accountSeq", "seq", "accountId", "id") for a in accs if isinstance(a, dict)), None)
+    if seq is None:
+        return "계좌가 없거나 accountSeq 를 못 찾았어요"
+    return ", ".join(field_names(c.holdings(str(seq)))) or "보유 없음"
+
+
+def _app_view() -> str:
+    """앱이 실제로 읽는 방식으로 읽어, 빠진 값(확인 불가)이 몇 개인지만 보여 준다."""
+    live = TossLive(TossReadClient.from_env)
+    h = live.holdings(force=True)
+    if not h.get("ok"):
+        raise ValueError(h.get("error"))
+    miss = {k: sum(1 for r in h["items"] if r.get(k) is None)
+            for k in ("symbol", "name", "quantity", "avg_price", "price", "value", "pnl")}
+    gaps = ", ".join(f"{k} {n}개" for k, n in miss.items() if n) or "없음"
+    return f"계좌 {len(h['accounts'])}개, 보유 {len(h['items'])}종목, 못 읽은 값: {gaps}"
 
 
 def _count(v) -> int:
