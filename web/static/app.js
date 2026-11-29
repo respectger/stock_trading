@@ -170,9 +170,15 @@ const TABS = {
       let d = await load();
       if (!d) return;
       const sel = $("#r-stock");
+      const kr = d.stocks.filter((s) => s.market === "KR").length, us = d.stocks.length - kr;
+      const groups = d.stocks.length > 1 ? `<optgroup label="여러 종목 한 번에">
+          <option value="ALL/">관심종목 전체 (${d.stocks.length}개)</option>
+          ${kr > 1 && us ? `<option value="ALL/KR">국내 전체 (${kr}개)</option>` : ""}
+          ${us > 1 && kr ? `<option value="ALL/US">미국 전체 (${us}개)</option>` : ""}</optgroup><optgroup label="한 종목">` : "";
       sel.innerHTML = d.stocks.length
-        ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
+        ? groups + d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("") + (groups ? "</optgroup>" : "")
         : `<option value="">관심종목을 먼저 추가하세요</option>`;
+      if (d.stocks.length > 1) sel.value = `${d.stocks[0].market}/${d.stocks[0].ticker}`;
       const pre = sessionStorage.getItem("rulePreset");
       if (pre) { sel.value = pre; sessionStorage.removeItem("rulePreset"); $("#rule-card").open = true; }
       $("#r-type").innerHTML = Object.entries(d.types).map(([k, t]) => `<option value="${k}">${esc(t.label)}</option>`).join("");
@@ -352,14 +358,21 @@ const TABS = {
         <p id="b-msg" class="error small" role="alert"></p>
       </form>
       <div id="bt-result"></div>
-      <div class="card"><h2>지난 리포트</h2><div id="bt-list"><p class="muted small">불러오는 중…</p></div></div>`,
+      <div class="card"><h2>지난 리포트</h2><div id="bt-list"><p class="muted small">불러오는 중…</p></div>
+        <h3 class="small">여러 종목</h3><div id="bt-batches"><p class="muted small">불러오는 중…</p></div></div>`,
     after: async () => {
       let d;
       try { d = await api("/api/signals"); } catch (err) { $("#b-msg").textContent = err.message; return; }
       const sel = $("#b-stock");
+      const kr = d.stocks.filter((s) => s.market === "KR").length, us = d.stocks.length - kr;
+      const groups = d.stocks.length > 1 ? `<optgroup label="여러 종목 한 번에">
+          <option value="ALL/">관심종목 전체 (${d.stocks.length}개)</option>
+          ${kr > 1 && us ? `<option value="ALL/KR">국내 전체 (${kr}개)</option>` : ""}
+          ${us > 1 && kr ? `<option value="ALL/US">미국 전체 (${us}개)</option>` : ""}</optgroup><optgroup label="한 종목">` : "";
       sel.innerHTML = d.stocks.length
-        ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
+        ? groups + d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("") + (groups ? "</optgroup>" : "")
         : `<option value="">관심종목을 먼저 추가하세요</option>`;
+      if (d.stocks.length > 1) sel.value = `${d.stocks[0].market}/${d.stocks[0].ticker}`;
       $("#b-type").innerHTML = Object.entries(d.types).map(([k, t]) => `<option value="${k}">${esc(t.label)}</option>`).join("");
       const syncType = () => {
         const t = d.types[$("#b-type").value];
@@ -387,7 +400,27 @@ const TABS = {
               <span class="${dirClass(r.total_return_pct)} nowrap">${fmtPct(r.total_return_pct)}</span></div></a>`).join("")
             : `<p class="muted small">아직 없어요.</p>`;
         } catch (err) { $("#bt-list").innerHTML = `<p class="error small">${esc(err.message)}</p>`; }
+        try {
+          const b = await api("/api/backtest/batches");
+          $("#bt-batches").innerHTML = b.batches.length ? b.batches.map((r) => `
+            <a class="item" href="#" data-batch="${esc(r.id)}"><div class="row small"><div><b>${r.tested}개 종목</b> ${esc(r.rule_text)}
+              <div class="muted">${r.created_at.slice(0, 16).replace("T", " ")} · 플러스 ${r.positive_stocks}/${r.tested} · 거래 ${r.trades}건</div></div>
+              <span class="${dirClass(r.avg_trade_pct)} nowrap">건당 ${fmtPct(r.avg_trade_pct)}</span></div></a>`).join("")
+            : `<p class="muted small">아직 없어요.</p>`;
+        } catch (err) { $("#bt-batches").innerHTML = `<p class="error small">${esc(err.message)}</p>`; }
       };
+      $("#bt-batches").addEventListener("click", async (e) => {
+        const a = e.target.closest("a[data-batch]");
+        if (!a) return;
+        e.preventDefault();
+        try { renderBatch(await api(`/api/backtest/batches/${encodeURIComponent(a.dataset.batch)}`)); } catch (err) { alertInline(err.message); }
+      });
+      $("#bt-result").addEventListener("click", async (e) => {
+        const a = e.target.closest("a[data-member]");
+        if (!a) return;
+        e.preventDefault();
+        try { renderBacktest(await api(`/api/backtests/${encodeURIComponent(a.dataset.member)}`)); } catch (err) { alertInline(err.message); }
+      });
       $("#bt-list").addEventListener("click", async (e) => {
         const a = e.target.closest("a[data-id]");
         if (!a) return;
@@ -398,15 +431,20 @@ const TABS = {
         e.preventDefault();
         $("#b-msg").textContent = "";
         const [market, ticker] = sel.value.split("/");
-        if (!ticker) { $("#b-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        if (!ticker && market !== "ALL") { $("#b-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
         const num = (el) => (el.classList.contains("hidden") || el.value === "" ? null : Number(el.value));
-        $("#b-btn").disabled = true; $("#b-btn").textContent = "계산 중… (처음엔 과거 데이터를 받느라 조금 걸려요)";
+        const batch = market === "ALL";
+        $("#b-btn").disabled = true;
+        $("#b-btn").textContent = batch ? "여러 종목 계산 중… (종목마다 과거 데이터를 받느라 시간이 걸려요)" : "계산 중… (처음엔 과거 데이터를 받느라 조금 걸려요)";
+        const common = { type: $("#b-type").value, value: num($("#b-value")), n: num($("#b-n")),
+          stop_pct: Number($("#b-stop").value), target_pct: Number($("#b-target").value),
+          max_days: Number($("#b-days").value), years: Number($("#b-years").value), slippage_pct: Number($("#b-slip").value || 0) };
         try {
-          const r = await api("/api/backtest", { method: "POST", body: JSON.stringify({
-            ticker, market, type: $("#b-type").value, value: num($("#b-value")), n: num($("#b-n")),
-            stop_pct: Number($("#b-stop").value), target_pct: Number($("#b-target").value),
-            max_days: Number($("#b-days").value), years: Number($("#b-years").value), slippage_pct: Number($("#b-slip").value || 0) }) });
-          renderBacktest(r);
+          if (batch) {
+            renderBatch(await api("/api/backtest/batch", { method: "POST", body: JSON.stringify({ ...common, markets: ticker ? [ticker] : null }) }));
+          } else {
+            renderBacktest(await api("/api/backtest", { method: "POST", body: JSON.stringify({ ...common, ticker, market }) }));
+          }
           loadList();
         } catch (err) { $("#b-msg").textContent = err.message; }
         finally { $("#b-btn").disabled = false; $("#b-btn").textContent = "백테스트 실행"; }
@@ -498,9 +536,15 @@ const TABS = {
         await loadReqs(); await load();
       });
       const sel = $("#o-stock");
+      const kr = d.stocks.filter((s) => s.market === "KR").length, us = d.stocks.length - kr;
+      const groups = d.stocks.length > 1 ? `<optgroup label="여러 종목 한 번에">
+          <option value="ALL/">관심종목 전체 (${d.stocks.length}개)</option>
+          ${kr > 1 && us ? `<option value="ALL/KR">국내 전체 (${kr}개)</option>` : ""}
+          ${us > 1 && kr ? `<option value="ALL/US">미국 전체 (${us}개)</option>` : ""}</optgroup><optgroup label="한 종목">` : "";
       sel.innerHTML = d.stocks.length
-        ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
+        ? groups + d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("") + (groups ? "</optgroup>" : "")
         : `<option value="">관심종목을 먼저 추가하세요</option>`;
+      if (d.stocks.length > 1) sel.value = `${d.stocks[0].market}/${d.stocks[0].ticker}`;
       const pre = sessionStorage.getItem("orderPreset");
       if (pre) { sel.value = pre; sessionStorage.removeItem("orderPreset"); $("#order-card").open = true; }
       let pending = null;
@@ -1078,6 +1122,49 @@ function renderBacktest(r) {
       <div class="row small"><span>데이터 기간</span><span>${r.data.first} ~ ${r.data.last} (${r.data.bars}일)</span></div>
       <div class="row small"><span>받은 시각</span><span>${r.data.fetched_at.slice(0, 16).replace("T", " ")}</span></div>
       <div class="row small"><span>수수료 · 매도세 · 슬리피지</span><span>${p.fee_pct}% · ${p.sell_tax_pct}% · ${p.slippage_pct}%</span></div>
+      <ul class="small muted">${r.limits.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      <p class="small muted">${esc(r.disclaimer)}</p>
+    </div>`;
+  $("#bt-result").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderBatch(r) {
+  const s = r.summary, v = r.verdict, p = r.params;
+  const ok = r.rows.filter((x) => !x.error), bad = r.rows.filter((x) => x.error);
+  const sumRows = [
+    ["계산한 종목", `${s.tested}개${s.failed ? ` <span class="muted">(실패 ${s.failed})</span>` : ""}`],
+    ["거래 합계", `${s.trades}건`],
+    ["승률", s.win_rate_pct == null ? "-" : `${s.win_rate_pct.toFixed(0)}%`],
+    ["거래 1건 평균 / 중앙값", `${pctCell(s.avg_trade_pct)} / ${pctCell(s.median_trade_pct)}`],
+    ["이익 합 ÷ 손실 합", num2(s.profit_factor)],
+    ["플러스인 종목", `${s.positive_stocks} / ${s.tested}`],
+    ["뒤 30%에서 플러스", `${s.oos_positive} / ${s.oos_tested}`],
+    ["그냥 보유보다 나은 종목", `${s.beat_buy_hold} / ${s.tested}`],
+    ["평균 총수익 (조건 / 보유)", `${pctCell(s.avg_total_return_pct)} / ${pctCell(s.avg_buy_hold_pct)}`],
+    ["평균 최대 낙폭", pctCell(s.avg_mdd_pct)],
+  ];
+  $("#bt-result").innerHTML = `
+    <div class="card">
+      <h2>여러 종목 백테스트 <span class="muted small">${s.tested}개 종목</span></h2>
+      <div>${esc(r.rule_text)} → 다음 날 시가 진입, 손절 ${p.stop_pct}% · 목표 ${p.target_pct}% · 최대 ${p.max_days}일 · 최근 ${p.years}년</div>
+      <div class="${v.level === "ok" ? "preview" : "warnbox"}"><b>${esc(v.title)}</b>
+        <ul class="small">${v.reasons.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+      <div class="tablewrap"><table class="bt"><tbody>${sumRows.map(([k, x]) => `<tr><th>${k}</th><td class="right">${x}</td></tr>`).join("")}</tbody></table></div>
+    </div>
+    <div class="card"><h2>종목별 결과</h2>
+      <div class="tablewrap"><table class="bt">
+        <thead><tr><th>종목</th><th class="nowrap">거래</th><th class="nowrap">총수익</th><th class="nowrap">뒤 30%</th><th class="nowrap">보유</th></tr></thead>
+        <tbody>${ok.map((x) => `<tr>
+          <th><a href="#" data-member="${esc(x.id)}">${esc(x.name)}</a> <span class="muted">${esc(x.ticker)}</span><div class="muted">${x.verdict === "ok" ? "플러스" : "근거 부족"} · 주변 ${x.grid_positive}/9</div></th>
+          <td>${x.trades ?? 0}</td><td>${pctCell(x.total_return_pct)}</td>
+          <td>${x.out_sample_trades ? pctCell(x.out_sample_pct) : "-"}</td><td>${pctCell(x.buy_hold_pct)}</td></tr>`).join("")}</tbody>
+      </table></div>
+      ${bad.length ? `<p class="error small">계산 못 한 종목: ${bad.map((x) => `${esc(x.name)} (${esc(x.error)})`).join(", ")}</p>` : ""}
+      <p class="muted small">종목 이름을 누르면 그 종목의 자세한 리포트가 열려요. "주변"은 손절·목표를 조금 바꾼 9가지 중 플러스인 수예요.</p>
+    </div>
+    <div class="card"><h2>데이터·가정</h2>
+      ${ok.map((x) => `<div class="small" style="margin:6px 0"><b>${esc(x.name)}</b> <span class="muted">${esc(x.ticker)}</span> · ${esc(x.source)}
+        <div class="muted">${x.period} · 받은 시각 ${x.fetched_at.slice(0, 16).replace("T", " ")}</div></div>`).join("")}
       <ul class="small muted">${r.limits.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
       <p class="small muted">${esc(r.disclaimer)}</p>
     </div>`;

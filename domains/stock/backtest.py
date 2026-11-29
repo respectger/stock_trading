@@ -240,3 +240,79 @@ def verdict(parts: dict, grid: list[dict]) -> dict:
         return {"level": "weak", "title": "근거 부족 — 기본값은 '매매 안 함'", "reasons": reasons}
     return {"level": "ok", "title": "과거 데이터에서는 비용 뒤에도 플러스였어요",
             "reasons": ["모의 주문으로 3개월 이상 실제 기록을 쌓아 비교해 보세요. 과거 성과는 미래를 보장하지 않아요."]}
+
+
+# ---------- 여러 종목 묶음 ----------
+MIN_STOCKS = 3           # 이보다 적으면 '여러 종목' 비교 의미가 약함
+BREADTH = 2 / 3          # 이 비율 이상 종목에서 플러스여야 '넓게 통함'으로 봄
+
+
+def combine(rows: list[dict]) -> dict:
+    """종목별 백테스트 결과를 한데 모은 요약과 결론.
+
+    rows: [{"ticker","market","name","report": run() 결과 또는 None, "error": str|None}]
+    거래는 종목마다 따로 복리로 계산된 것을 그대로 모은다 (자금 배분은 가정하지 않음).
+    """
+    done = [r for r in rows if r.get("report")]
+    trades = [t for r in done for t in r["report"].get("trades", [])]
+    rets = [t["return_pct"] for t in trades]
+    wins = [x for x in rets if x > 0]
+    losses = [x for x in rets if x <= 0]
+
+    def full(r):
+        return r["report"]["metrics"]["full"]
+
+    def total(m):
+        return m.get("total_return_pct")
+
+    positive = sum(1 for r in done if (total(full(r)) or 0) > 0)
+    oos = [r["report"]["metrics"]["out_sample"] for r in done]
+    oos_tested = [m for m in oos if m.get("trades")]
+    oos_positive = sum(1 for m in oos_tested if (total(m) or 0) > 0)
+    beat = sum(1 for r in done if total(full(r)) is not None and total(r["report"]["metrics"]["buy_hold"]) is not None
+               and total(full(r)) > total(r["report"]["metrics"]["buy_hold"]))
+    ok_verdicts = sum(1 for r in done if r["report"]["verdict"]["level"] == "ok")
+
+    def avg(xs):
+        xs = [x for x in xs if x is not None]
+        return sum(xs) / len(xs) if xs else None
+
+    srt = sorted(rets)
+    median = None
+    if srt:
+        m = len(srt) // 2
+        median = srt[m] if len(srt) % 2 else (srt[m - 1] + srt[m]) / 2
+    summary = {
+        "stocks": len(rows), "tested": len(done), "failed": len(rows) - len(done),
+        "trades": len(trades), "win_rate_pct": (len(wins) / len(trades) * 100) if trades else None,
+        "avg_trade_pct": avg(rets), "median_trade_pct": median,
+        "profit_factor": (sum(wins) / -sum(losses)) if losses and sum(losses) < 0 else None,
+        "avg_days": avg([t["days"] for t in trades]),
+        "positive_stocks": positive, "oos_tested": len(oos_tested), "oos_positive": oos_positive,
+        "beat_buy_hold": beat, "ok_verdicts": ok_verdicts,
+        "avg_total_return_pct": avg([total(full(r)) for r in done]),
+        "avg_buy_hold_pct": avg([total(r["report"]["metrics"]["buy_hold"]) for r in done]),
+        "avg_mdd_pct": avg([full(r).get("mdd_pct") for r in done]),
+    }
+    return {"summary": summary, "verdict": combined_verdict(summary)}
+
+
+def combined_verdict(s: dict) -> dict:
+    reasons = []
+    if s["tested"] < MIN_STOCKS:
+        reasons.append(f"계산된 종목이 {s['tested']}개라 '여러 종목에서 통하는지' 보기엔 적어요 ({MIN_STOCKS}개 이상 권장).")
+    if s["trades"] < MIN_TRADES:
+        reasons.append(f"모든 종목을 합쳐도 거래 {s['trades']}건으로 {MIN_TRADES}건 미만이에요.")
+    if (s["avg_trade_pct"] or 0) <= 0:
+        reasons.append("비용을 뺀 거래 1건당 평균 수익이 0 이하예요.")
+    if s["tested"] and s["positive_stocks"] < s["tested"] * BREADTH:
+        reasons.append(f"{s['tested']}개 종목 중 {s['positive_stocks']}개만 플러스라 일부 종목에서만 통했어요.")
+    if s["oos_tested"] and s["oos_positive"] < s["oos_tested"] / 2:
+        reasons.append(f"뒤 30% 확인 구간에서 {s['oos_tested']}개 중 {s['oos_positive']}개만 플러스예요.")
+    if s["tested"] and s["beat_buy_hold"] < s["tested"] / 2:
+        reasons.append(f"그냥 보유한 것보다 나은 종목이 {s['tested']}개 중 {s['beat_buy_hold']}개예요.")
+    if reasons:
+        return {"level": "weak", "title": "근거 부족 — 기본값은 '매매 안 함'", "reasons": reasons}
+    return {"level": "ok", "title": "여러 종목에서 비용 뒤에도 플러스였어요",
+            "reasons": ["관심 종목은 직접 고른 종목이라 선택 편향이 있을 수 있어요. 모의 주문으로 3개월 이상 기록을 쌓아 비교해 보세요.",
+                        "과거 성과는 미래를 보장하지 않아요."]}

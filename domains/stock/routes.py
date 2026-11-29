@@ -102,6 +102,21 @@ class BacktestBody(BaseModel):
     slippage_pct: float = Field(0.1, ge=0, le=5)
 
 
+class BatchItem(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(default="AUTO", max_length=4)
+
+
+class BatchBacktestBody(BacktestBody):
+    ticker: str = Field(default="", max_length=12)          # 묶음에서는 안 씀
+    items: list[BatchItem] | None = Field(default=None, max_length=50)
+    markets: list[str] | None = Field(default=None, max_length=2)
+
+
+BATCH_MAX = 20
+BT_DISCLAIMER = "과거 성과이며 미래를 보장하지 않아요. 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있어요."
+
+
 class TradeNoteBody(BaseModel):
     exit_reason: str = Field(default="", max_length=300)
     followed: str = Field(default="unknown", pattern="^(yes|no|unknown)$")
@@ -527,29 +542,18 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     def report_list() -> list[dict]:
         return store.read("backtest_index", []) or []
 
-    @router.post("/backtest")
-    def run_backtest(body: BacktestBody):
-        try:
-            ticker, market = mk.normalize(body.ticker, body.market)
-            value, n = cond.validate(body.type, body.value, body.n)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
-        try:
-            hist = prices.history(ticker, market, body.years)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
+    def compute_backtest(ticker: str, market: str, body, value, n, *, single: bool = True) -> dict:
+        """한 종목 백테스트 리포트를 만든다 (저장은 하지 않음). 실패하면 ValueError."""
+        hist = prices.history(ticker, market, body.years)
         bars = hist["bars"]
         cur = mk.MARKETS[market]["currency"]
         rule = {"type": body.type, "value": value, "n": n}
         s_ = book.settings()
         fee = s_["fee_pct_kr"] if market == "KR" else s_["fee_pct_us"]
         tax = s_["tax_pct_kr_sell"] if market == "KR" else 0.0
-        try:
-            res = bt.run(rule, bars, cur, stop_pct=body.stop_pct, target_pct=body.target_pct,
-                         max_days=body.max_days, fee_pct=fee, sell_tax_pct=tax, slip_pct=body.slippage_pct,
-                         warmup=min((n or 14) + 1, len(bars) // 3))
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
+        res = bt.run(rule, bars, cur, stop_pct=body.stop_pct, target_pct=body.target_pct,
+                     max_days=body.max_days, fee_pct=fee, sell_tax_pct=tax, slip_pct=body.slippage_pct,
+                     warmup=min((n or 14) + 1, len(bars) // 3))
         name = next((it["name"] for it in load() if it["ticker"] == ticker and it["market"] == market), None)
         if not name:
             try:
@@ -559,9 +563,10 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         limits = [
             "일봉 데이터라 하루 안에서 손절과 목표 중 무엇이 먼저였는지 알 수 없어, 둘 다 닿은 날은 손절로 계산했어요.",
             "배당은 넣지 않았어요 (주식 분할은 출처에서 조정된 가격).",
-            "지금 고른 한 종목만 본 결과라, 상장폐지 종목이 빠지는 생존 편향을 점검하지 못했어요.",
             "신호 다음 날 시가에 산다고 가정했어요. 실제 체결가는 다를 수 있어요.",
         ]
+        if single:
+            limits.insert(2, "지금 고른 한 종목만 본 결과라, 상장폐지 종목이 빠지는 생존 편향을 점검하지 못했어요.")
         if fee == 0 and tax == 0:
             limits.insert(0, "수수료·세금이 0으로 설정돼 있어요. 설정 탭 모의 계좌에서 증권사 값을 넣으면 더 정확해져요.")
         if body.type.startswith("price_"):
@@ -569,24 +574,151 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         if hist.get("stale"):
             limits.append("오늘 과거 데이터를 새로 받지 못해 이전에 받은 값을 썼어요.")
         now = datetime.now(mk.KST)
-        report = {
+        return {
             "id": f"{now:%Y%m%d_%H%M%S}_{market}_{ticker}", "created_at": now.isoformat(timespec="seconds"),
             "ticker": ticker, "market": market, "name": name, "currency": cur,
             "rule": rule, "rule_text": cond.describe(rule, cur),
             "params": {"stop_pct": body.stop_pct, "target_pct": body.target_pct, "max_days": body.max_days,
                        "years": body.years, "fee_pct": fee, "sell_tax_pct": tax, "slippage_pct": body.slippage_pct},
             "data": {"source": hist["source"], "fetched_at": hist["fetched_at"], "bars": len(bars),
-                     "first": bars[0]["date"], "last": bars[-1]["date"]},
+                     "first": bars[0]["date"], "last": bars[-1]["date"], "stale": bool(hist.get("stale"))},
             **res, "limits": limits,
-            "disclaimer": "과거 성과이며 미래를 보장하지 않아요. 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있어요.",
+            "disclaimer": BT_DISCLAIMER,
         }
+
+    @router.post("/backtest")
+    def run_backtest(body: BacktestBody):
+        try:
+            ticker, market = mk.normalize(body.ticker, body.market)
+            value, n = cond.validate(body.type, body.value, body.n)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        try:
+            report = compute_backtest(ticker, market, body, value, n)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
         reports.write(report["id"], report)
-        f = res["metrics"]["full"]
-        idx = [{"id": report["id"], "created_at": report["created_at"], "name": name, "ticker": ticker,
-                "market": market, "rule_text": report["rule_text"], "verdict": res["verdict"]["level"],
+        f = report["metrics"]["full"]
+        idx = [{"id": report["id"], "created_at": report["created_at"], "name": report["name"], "ticker": ticker,
+                "market": market, "rule_text": report["rule_text"], "verdict": report["verdict"]["level"],
                 "total_return_pct": f.get("total_return_pct"), "trades": f.get("trades")}] + report_list()
         store.write("backtest_index", idx[:30])
         return report
+
+    # ---- 여러 종목 한 번에 ----
+    def batch_list() -> list[dict]:
+        return store.read("backtest_batch_index", []) or []
+
+    def batch_member_ids() -> set[str]:
+        out = set()
+        for b in batch_list():
+            out.update(b.get("members", []))
+        return out
+
+    @router.post("/backtest/batch")
+    def run_batch(body: BatchBacktestBody):
+        try:
+            value, n = cond.validate(body.type, body.value, body.n)
+            if body.items:
+                targets = [mk.normalize(x.ticker, x.market) for x in body.items]
+            else:
+                targets = [(it["ticker"], it["market"]) for it in load()]
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        if body.type.startswith("price_"):
+            raise HTTPException(400, "고정 가격 조건은 종목마다 가격대가 달라 여러 종목에 한꺼번에 쓸 수 없어요. 한 종목 백테스트를 쓰세요.")
+        if body.markets and not set(body.markets) <= {"KR", "US"}:
+            raise HTTPException(400, "시장은 KR 또는 US만 고를 수 있어요.")
+        targets = list(dict.fromkeys(targets))       # 중복 제거, 순서 유지
+        if body.markets:
+            targets = [t for t in targets if t[1] in body.markets]
+        if not targets:
+            raise HTTPException(400, "백테스트할 종목이 없어요. 관심 종목을 먼저 추가하세요.")
+        if len(targets) > BATCH_MAX:
+            raise HTTPException(400, f"한 번에 {BATCH_MAX}개 종목까지 할 수 있어요 (지금 {len(targets)}개).")
+        rows, members = [], []
+        for ticker, market in targets:
+            try:
+                rep = compute_backtest(ticker, market, body, value, n, single=False)
+            except ValueError as exc:
+                nm = names().get((ticker, market), ticker)
+                rows.append({"ticker": ticker, "market": market, "name": nm, "report": None, "error": str(exc)})
+                continue
+            except Exception:
+                nm = names().get((ticker, market), ticker)
+                rows.append({"ticker": ticker, "market": market, "name": nm, "report": None,
+                             "error": "데이터를 가져오는 중 문제가 생겼어요."})
+                continue
+            reports.write(rep["id"], rep)
+            members.append(rep["id"])
+            rows.append({"ticker": ticker, "market": market, "name": rep["name"], "report": rep, "error": None})
+        comb = bt.combine(rows)
+        now = datetime.now(mk.KST)
+        first = next((r["report"] for r in rows if r["report"]), None)
+        cur_note = sorted({r["report"]["currency"] for r in rows if r["report"]})
+
+        def row_view(r):
+            if not r["report"]:
+                return {"ticker": r["ticker"], "market": r["market"], "name": r["name"], "error": r["error"]}
+            rep = r["report"]
+            m = rep["metrics"]
+            return {"ticker": r["ticker"], "market": r["market"], "name": r["name"], "id": rep["id"],
+                    "currency": rep["currency"],
+                    "trades": m["full"].get("trades"), "win_rate_pct": m["full"].get("win_rate_pct"),
+                    "total_return_pct": m["full"].get("total_return_pct"), "mdd_pct": m["full"].get("mdd_pct"),
+                    "out_sample_pct": m["out_sample"].get("total_return_pct"),
+                    "out_sample_trades": m["out_sample"].get("trades"),
+                    "buy_hold_pct": m["buy_hold"].get("total_return_pct"),
+                    "grid_positive": sum(1 for g in rep["grid"] if (g["total_return_pct"] or 0) > 0),
+                    "verdict": rep["verdict"]["level"],
+                    "period": f"{rep['data']['first']}~{rep['data']['last']}",
+                    "source": rep["data"]["source"], "fetched_at": rep["data"]["fetched_at"],
+                    "stale": rep["data"].get("stale", False)}
+
+        views = [row_view(r) for r in rows]
+        views.sort(key=lambda v: (v.get("error") is not None, -(v.get("total_return_pct") or -1e9)))
+        limits = [
+            "관심 종목은 직접 고른 종목이라, 상장폐지 종목이나 고르지 않은 종목이 빠진 선택 편향이 있어요.",
+            "종목마다 따로 계산한 결과를 모은 것이에요. 여러 종목에 돈을 나눠 담는 상황(자금 배분·동시 보유 한도)은 계산하지 않았어요.",
+            "일봉 데이터라 같은 날 손절과 목표에 모두 닿으면 손절로 계산했어요. 배당은 넣지 않았어요.",
+        ]
+        if len(cur_note) > 1:
+            limits.append("국내(원)와 미국(달러) 종목이 섞여 있어요. 수익률(%)만 비교하고 환율 변동은 넣지 않았어요.")
+        if comb["summary"]["failed"]:
+            limits.append(f"{comb['summary']['failed']}개 종목은 데이터를 못 받아 빠졌어요.")
+        if any(v.get("stale") for v in views):
+            limits.append("일부 종목은 오늘 새 데이터를 못 받아 이전에 받은 값을 썼어요.")
+        if first and first["params"]["fee_pct"] == 0:
+            limits.insert(0, "수수료가 0으로 설정돼 있어요. 설정 탭 모의 계좌에서 증권사 값을 넣으면 더 정확해져요.")
+        batch = {
+            "id": f"batch_{now:%Y%m%d_%H%M%S}", "created_at": now.isoformat(timespec="seconds"),
+            "rule": {"type": body.type, "value": value, "n": n},
+            "rule_text": cond.describe({"type": body.type, "value": value, "n": n}, cur_note[0] if cur_note else "KRW"),
+            "params": {"stop_pct": body.stop_pct, "target_pct": body.target_pct, "max_days": body.max_days,
+                       "years": body.years, "slippage_pct": body.slippage_pct},
+            "rows": views, **comb, "limits": limits, "disclaimer": BT_DISCLAIMER,
+        }
+        reports.write(batch["id"], batch)
+        s = comb["summary"]
+        idx = [{"id": batch["id"], "created_at": batch["created_at"], "rule_text": batch["rule_text"],
+                "stocks": s["stocks"], "tested": s["tested"], "positive_stocks": s["positive_stocks"],
+                "trades": s["trades"], "avg_trade_pct": s["avg_trade_pct"],
+                "verdict": comb["verdict"]["level"], "members": members}] + batch_list()
+        store.write("backtest_batch_index", idx[:15])
+        return batch
+
+    @router.get("/backtest/batches")
+    def list_batches():
+        return {"batches": [{k: v for k, v in b.items() if k != "members"} for b in batch_list()]}
+
+    @router.get("/backtest/batches/{batch_id}")
+    def get_batch(batch_id: str):
+        if batch_id not in {b["id"] for b in batch_list()}:
+            raise HTTPException(404, "리포트를 찾을 수 없어요.")
+        data = reports.read(batch_id, None)
+        if not data:
+            raise HTTPException(404, "리포트 파일이 없어요.")
+        return data
 
     @router.get("/backtests")
     def list_backtests():
@@ -594,7 +726,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
 
     @router.get("/backtests/{report_id}")
     def get_backtest(report_id: str):
-        if report_id not in {r["id"] for r in report_list()}:
+        if report_id not in {r["id"] for r in report_list()} | batch_member_ids():
             raise HTTPException(404, "리포트를 찾을 수 없어요.")
         data = reports.read(report_id, None)
         if not data:
@@ -616,8 +748,9 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
 
     def bt_reports() -> list[dict]:
         out = []
-        for x in report_list():
-            r = reports.read(x["id"], None)
+        ids = [x["id"] for x in report_list()] + [i for b in batch_list() for i in b.get("members", [])]
+        for rid in sorted(set(ids), reverse=True):      # id가 시각으로 시작 → 최신 먼저
+            r = reports.read(rid, None)
             if r:
                 out.append(r)
         return out
