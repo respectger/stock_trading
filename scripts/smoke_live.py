@@ -26,8 +26,8 @@ def main() -> int:
             q = quote_from_bars(bars)
             if not q:
                 raise ValueError("빈 데이터")
-            print(f"[OK]   {market}:{ticker} 봉 {len(bars)}개, 마지막 {q['bar_date']} 종가 {q['price']:,.2f}"
-                  f" (전일 대비 {q['change_pct']:+.2f}%)" if q["change_pct"] is not None else "")
+            pct = f" (전일 대비 {q['change_pct']:+.2f}%)" if q["change_pct"] is not None else ""
+            print(f"[OK]   {market}:{ticker} 봉 {len(bars)}개, 마지막 {q['bar_date']} 종가 {q['price']:,.2f}{pct}")
         except Exception as exc:
             failed += 1
             print(f"[FAIL] {market}:{ticker} {type(exc).__name__}: {str(exc)[:200]}")
