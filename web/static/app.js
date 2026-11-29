@@ -223,6 +223,69 @@ const TABS = {
       api("/api/settings").then((s) => scheduleRefresh(s.refresh_minutes, load)).catch(() => {});
     },
   },
+  brief: {
+    title: "장 전 브리핑",
+    render: () => `
+      <div class="card">
+        <div class="seg" id="br-seg">
+          <label><input type="radio" name="br-m" value="KR" checked><span>국내</span></label>
+          <label><input type="radio" name="br-m" value="US"><span>미국</span></label>
+        </div>
+        <p class="muted small" id="br-times"></p>
+        <button type="button" id="br-new" class="secondary">지금 새로 만들기</button>
+        <label class="check small"><input type="checkbox" id="br-push"> 브리핑이 만들어지면 휴대폰 알림 받기</label>
+        <p id="br-msg" class="error small" role="alert"></p>
+      </div>
+      <div id="br-body"><p class="muted">불러오는 중…</p></div>
+      <div class="card"><h2>지난 브리핑</h2><div id="br-list"></div></div>`,
+    after: async () => {
+      let list = [];
+      const market = () => document.querySelector("input[name=br-m]:checked").value;
+      const show = async (id) => {
+        if (!id) {
+          $("#br-body").innerHTML = `<div class="card"><p class="muted">아직 ${market() === "KR" ? "국내" : "미국"} 브리핑이 없어요. <b>지금 새로 만들기</b>를 눌러 보세요.</p></div>`;
+          return;
+        }
+        try { renderBrief(await api(`/api/briefs/${encodeURIComponent(id)}`)); }
+        catch (err) { $("#br-body").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+      };
+      const refresh = async (pick) => {
+        const d = await api("/api/briefs");
+        list = d.briefs;
+        $("#br-times").textContent = `자동 작성: 국내 ${d.times.KR}, 미국 ${d.times.US}. PC 앱이 켜져 있을 때만 만들어져요.`;
+        $("#br-push").checked = d.push;
+        $("#br-list").innerHTML = list.length ? list.map((b) => `
+          <a class="item" href="#" data-id="${esc(b.id)}"><div class="row small"><div><b>${esc(b.title)}</b> ${esc(b.date)}
+            <div class="muted">${esc(b.summary)}</div></div><span class="muted nowrap">${b.created_at.slice(11, 16)}</span></div></a>`).join("")
+          : `<p class="muted small">아직 없어요.</p>`;
+        await show(pick || (list.find((b) => b.market === market()) || {}).id);
+      };
+      $("#br-seg").addEventListener("change", () => show((list.find((b) => b.market === market()) || {}).id));
+      $("#br-list").addEventListener("click", (e) => {
+        const a = e.target.closest("a[data-id]");
+        if (!a) return;
+        e.preventDefault();
+        show(a.dataset.id);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+      $("#br-new").addEventListener("click", async () => {
+        $("#br-msg").textContent = "";
+        $("#br-new").disabled = true; $("#br-new").textContent = "만드는 중…";
+        try { const b = await api(`/api/briefs/${market()}`, { method: "POST" }); await refresh(b.id); }
+        catch (err) { $("#br-msg").textContent = err.message; }
+        finally { $("#br-new").disabled = false; $("#br-new").textContent = "지금 새로 만들기"; }
+      });
+      $("#br-push").addEventListener("change", async (e) => {
+        try { await api(`/api/settings/brief?push_on=${e.target.checked}`, { method: "PUT" }); }
+        catch (err) { $("#br-msg").textContent = err.message; }
+      });
+      try {
+        const d = await api("/api/briefs");
+        if (d.briefs.length) document.querySelector(`input[name=br-m][value=${d.briefs[0].market}]`).checked = true;
+        await refresh();
+      } catch (err) { $("#br-body").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+    },
+  },
   backtest: {
     title: "조건 백테스트",
     nav: "signals",
@@ -790,6 +853,54 @@ function renderWatchlist(d) {
         <div class="muted small src">${sourceLine(it)}</div>
       </a>`;
   }).join("");
+}
+
+// ---- 브리핑 표시 ----
+function fmtNum(v, cur) { return v == null ? "확인 불가" : cur ? fmtPrice(v, cur) : Number(v).toLocaleString("ko-KR", { maximumFractionDigits: 2 }); }
+function pctOr(v) { return v == null ? `<span class="muted">확인 불가</span>` : `<span class="${dirClass(v)}">${fmtPct(v)}</span>`; }
+function renderBrief(b) {
+  const at = (iso) => (iso ? iso.slice(5, 16).replace("T", " ") : "확인 불가");
+  const STATUS_T = { met: "충족", not_met: "미충족", no_data: "데이터 부족", off: "꺼짐" };
+  const okMark = (ok) => (ok === false ? `<span class="error">확인 필요</span>` : ok === true ? "정상" : `<span class="muted">확인 불가</span>`);
+  $("#br-body").innerHTML = `
+    <div class="card">
+      <h2>${esc(b.title)} <span class="muted small">${esc(b.date)}</span></h2>
+      <div class="muted small">작성 ${at(b.created_at)} (한국시간) · ${esc(b.session_note)}</div>
+      <div class="preview"><ul class="small">${b.summary.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+    </div>
+    <div class="card"><h2>지수·환율</h2>
+      ${b.indexes.map((i) => `<div class="row small"><div><b>${esc(i.name)}</b><div class="muted">${i.error ? esc("가격을 못 받았어요: " + i.error) : `${mdate(i.bar_date)} 봉 · ${esc(i.source)}`}</div></div>
+        <div class="right">${fmtNum(i.close)}<div>${pctOr(i.change_pct)}</div></div></div>`).join("")}
+      ${b.fx ? `<div class="row small"><div><b>USD/KRW</b><div class="muted">${mdate(b.fx.bar_date)} 봉 · ${esc(b.fx.source)}</div></div>
+        <div class="right">${fmtNum(b.fx.rate)}<div>${pctOr(b.fx.change_pct)}</div></div></div>` : `<div class="row small"><b>USD/KRW</b><span class="muted">확인 불가</span></div>`}
+    </div>
+    <div class="card"><h2>관심종목</h2>
+      ${b.stocks.length ? b.stocks.map((s) => `
+        <div class="rule">
+          <div class="rule-top"><div><b>${esc(s.name)}</b> <span class="muted small">${esc(s.ticker)}</span></div>
+            <div class="right">${fmtNum(s.close, s.currency)} ${pctOr(s.change_pct)}</div></div>
+          ${s.error ? `<div class="error small">가격을 못 받았어요: ${esc(s.error)}</div>` : `
+          <div class="small">5일 ${pctOr(s.ret5_pct)} · 20일 ${pctOr(s.ret20_pct)} · 1년 고점 대비 ${pctOr(s.from_high_pct)}</div>
+          <div class="small muted">거래량 ${s.vol_ratio == null ? "확인 불가" : `20일 평균의 ${s.vol_ratio.toFixed(1)}배`} · RSI(14) ${s.rsi14 == null ? "확인 불가" : s.rsi14.toFixed(0)}
+            · 20일선 ${s.above_ma20 == null ? "확인 불가" : s.above_ma20 ? "위" : "아래"}</div>
+          <div class="small muted">${mdate(s.bar_date)} 봉 · ${esc(s.source || "")} · ${hhmm(s.fetched_at)} 조회${s.stale ? " (이전 값)" : ""}</div>`}
+        </div>`).join("") : `<p class="muted small">이 시장 관심종목이 없어요.</p>`}
+    </div>
+    ${b.holdings.length ? `<div class="card"><h2>모의 보유 종목</h2>${b.holdings.map((h) => `
+      <div class="row small"><div><b>${esc(h.name)}</b> ${h.qty}주<div class="muted">평균 ${fmtNum(h.avg, h.currency)} · 현재 ${fmtNum(h.price, h.currency)}
+        ${h.stop || h.target ? `<br>손절 ${fmtNum(h.stop, h.currency)} · 목표 ${fmtNum(h.target, h.currency)}` : ""}</div>
+        ${h.near.length ? `<div class="warn">${esc(h.near.join(", "))}</div>` : ""}</div>
+        <div class="right">${pctOr(h.pnl_pct)}<div class="muted">비중 ${h.weight_pct == null ? "확인 불가" : h.weight_pct.toFixed(1) + "%"}</div></div></div>`).join("")}</div>` : ""}
+    <div class="card"><h2>조건 상태</h2>
+      ${b.rules.length ? b.rules.map((r) => `<div class="row small"><div><b>${esc(r.name)}</b> ${esc(r.text)}<div class="muted">${esc(r.detail || "")}</div></div>
+        <span class="nowrap">${STATUS_T[r.status] || esc(r.status)}</span></div>`).join("") : `<p class="muted small">조건이 없어요.</p>`}
+      ${b.events.length ? `<p class="small"><b>지난 24시간 기록</b></p>${b.events.map((e) => `<div class="small">${at(e.at)} ${esc(e.name)} · ${esc(e.rule)}</div>`).join("")}` : ""}
+    </div>
+    <div class="card"><h2>리스크 상태 (모의 계좌)</h2>
+      ${b.risk.map((r) => `<div class="row small"><div>${esc(r.name)}<div class="muted">${esc(r.limit)}</div></div>
+        <div class="right">${esc(r.value)}<div>${okMark(r.ok)}</div></div></div>`).join("")}
+    </div>
+    <p class="muted small">${esc(b.disclaimer)}</p>`;
 }
 
 // ---- 백테스트 결과 ----

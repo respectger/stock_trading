@@ -37,7 +37,7 @@ main { padding: 16px 16px calc(84px + env(safe-area-inset-bottom)); max-width: 7
 .row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .row:last-child { border-bottom: none; }
 
-.tabbar { position: fixed; bottom: 0; left: 0; right: 0; display: grid; grid-template-columns: repeat(4, 1fr);
+.tabbar { position: fixed; bottom: 0; left: 0; right: 0; display: grid; grid-template-columns: repeat(5, 1fr);
   background: var(--card); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
 .tabbar a { display: grid; justify-items: center; gap: 2px; padding: 8px 0 10px; font-size: 12px;
   color: var(--muted); text-decoration: none; }
@@ -111,3 +111,7 @@ table.bt th, table.bt td { padding: 6px 3px; border-bottom: 1px solid var(--line
 table.bt thead th { color: var(--muted); font-weight: 600; }
 table.bt tbody th { text-align: left; font-weight: 500; color: var(--muted); }
 .warnbox ul, .preview ul { margin: 6px 0 0; padding-left: 18px; }
+
+.right { text-align: right; white-space: nowrap; }
+.check { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.check input { width: auto; }

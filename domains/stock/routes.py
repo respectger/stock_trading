@@ -18,6 +18,8 @@ from core import backup
 from domains.stock import export, mock
 from domains.stock import risk
 from domains.stock import backtest as bt
+from domains.stock import brief as brief_mod
+from domains.stock.prices import INDEXES
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
 from domains.stock.signals import SignalService
@@ -109,7 +111,7 @@ class PushEndpointBody(BaseModel):
 
 
 def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, background=False,
-             orders_dir=None, push_session=None, reports_dir=None) -> None:
+             orders_dir=None, push_session=None, reports_dir=None, briefs_dir=None, clock=None) -> None:
     """background=True 면 앱이 켜져 있는 동안 새로고침 주기마다 조건을 확인한다 (run.py 에서 켬)."""
     store: Store = app.state.store
     cache = Store(cache_dir or ROOT / "data" / "cache" / "prices")
@@ -580,6 +582,91 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             raise HTTPException(404, "리포트 파일이 없어요.")
         return data
 
+    # ---- 장 전 브리핑 ----
+    briefs = Store(briefs_dir or ROOT / "reports" / "briefs")
+    now_fn = clock or (lambda: datetime.now(mk.KST))
+    brief_lock = threading.Lock()
+
+    def brief_index() -> list[dict]:
+        return store.read("brief_index", []) or []
+
+    def make_brief(market: str) -> dict:
+        with brief_lock:
+            watch = load()
+            keys = [(it["ticker"], it["market"]) for it in watch if it["market"] in brief_mod.STOCK_MARKETS[market]]
+            quotes = prices.get_many(keys) if keys else {}
+            bars_ = {k: prices.bars(*k) for k, q in quotes.items() if q["ok"]}
+            idx = {}
+            for code in brief_mod.INDEX_SETS[market]:
+                r = prices.get(code, "IDX")
+                idx[code] = {**r, "bars": prices.bars(code, "IDX") if r["ok"] else []}
+            fx_res = prices.get(*FX_KEY)
+            fx = {**fx_res, "bars": prices.bars(*FX_KEY) if fx_res["ok"] else []}
+            st = book.settings()
+            try:
+                led = mock.ledger(book.orders(), st["mock_capital_krw"])
+                keys_h = set(led["positions"])
+                need_fx = any(m == "US" for _, m in keys_h)
+                snap = mock.snapshot(led, marks_for(keys_h), fx_now()["rate"] if need_fx else 1.0)
+                pf = {**snap, "realized_events": led["realized_events"]}
+            except mock.OrderError:
+                pf = {"rows": [], "cash_pct": None, "equity_krw": None, "realized_events": []}
+            b = brief_mod.build(market, now_fn(), watch=watch, quotes=quotes, bars=bars_, indexes=idx, fx=fx,
+                                rules=signals.evaluate_all(names()), events=signals.events(200), portfolio=pf,
+                                orders=book.orders(), order_settings=orders_svc.settings(),
+                                orders_today=orders_svc._orders_today())
+            briefs.write(b["id"], b)
+            md = briefs.base_dir / f"{b['id']}.md"
+            md.write_text(brief_mod.to_markdown(b), encoding="utf-8")
+            idx_list = [x for x in brief_index() if x["id"] != b["id"]]
+            idx_list.insert(0, {"id": b["id"], "market": market, "title": b["title"], "date": b["date"],
+                                "created_at": b["created_at"], "summary": b["summary"][0]})
+            store.write("brief_index", idx_list[:60])
+            return b
+
+    def brief_push_on() -> bool:
+        return bool((store.read("app_settings", {}) or {}).get("brief_push", True))
+
+    def scheduled_briefs() -> None:
+        """백그라운드에서 1분마다 부른다. 시간이 됐고 오늘 아직 없으면 만들고 알림을 보낸다."""
+        for market in ("KR", "US"):
+            day = brief_mod.due(market, now_fn())
+            if not day or any(x["id"] == f"{day}_{market.lower()}" for x in brief_index()):
+                continue
+            b = make_brief(market)
+            if brief_push_on() and push.subs():
+                push.send_async(b["title"], b["summary"][0], "/#brief")
+
+    app.state.scheduled_briefs = scheduled_briefs
+
+    @router.get("/briefs")
+    def list_briefs():
+        return {"briefs": brief_index(), "push": brief_push_on(),
+                "times": {"KR": "평일 08:30 (한국시간)", "US": "평일 뉴욕 08:30 (개장 1시간 전, 한국시간 22:30 또는 서머타임 21:30)"}}
+
+    @router.get("/briefs/{brief_id}")
+    def get_brief(brief_id: str):
+        if brief_id not in {x["id"] for x in brief_index()}:
+            raise HTTPException(404, "브리핑을 찾을 수 없어요.")
+        data = briefs.read(brief_id, None)
+        if not data:
+            raise HTTPException(404, "브리핑 파일이 없어요.")
+        return data
+
+    @router.post("/briefs/{market}")
+    def new_brief(market: str):
+        market = market.upper()
+        if market not in ("KR", "US"):
+            raise HTTPException(400, "시장은 KR 또는 US예요.")
+        return make_brief(market)
+
+    @router.put("/settings/brief")
+    def set_brief(push_on: bool):
+        saved = store.read("app_settings", {}) or {}
+        saved["brief_push"] = push_on
+        store.write("app_settings", saved)
+        return {"push": push_on}
+
     # ---- 휴대폰 알림 (웹 푸시) ----
     @router.get("/push/key")
     def push_key():
@@ -615,4 +702,14 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 except Exception as exc:  # 한 번 실패해도 다음 주기에 다시 시도
                     print(f"[신호 확인 실패] {type(exc).__name__}: {str(exc)[:120]}")
 
+        def brief_loop():
+            # 장 전 브리핑: 1분마다 시간 확인 (국내 08:30, 미국 뉴욕 08:30)
+            while True:
+                try:
+                    scheduled_briefs()
+                except Exception as exc:
+                    print(f"[브리핑 실패] {type(exc).__name__}: {str(exc)[:120]}")
+                time.sleep(60)
+
         threading.Thread(target=loop, name="signal-checker", daemon=True).start()
+        threading.Thread(target=brief_loop, name="brief-scheduler", daemon=True).start()

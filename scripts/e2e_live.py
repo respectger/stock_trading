@@ -47,7 +47,7 @@ def start_server(tmp: Path, pin: str) -> None:
     settings = Settings(app_pin=pin, host="127.0.0.1", port=PORT, data_dir=tmp / "app")
     app = create_app(settings, extensions=[lambda a: register(
         a, cache_dir=tmp / "cache", journal_dir=tmp / "journal" / "signals", orders_dir=tmp / "journal" / "orders",
-        reports_dir=tmp / "reports")])
+        reports_dir=tmp / "reports", briefs_dir=tmp / "briefs")])
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     for _ in range(50):
@@ -215,6 +215,20 @@ def run(s: requests.Session, pin: str) -> None:
               f"그냥 보유 {bh['total_return_pct']:+.1f}%, 판단: {bt_['verdict']['title']}")
     check("백테스트 리포트 목록", len(j(s.get(f"{BASE}/api/backtests"))["reports"]) == 2)
 
+    # ---- 장 전 브리핑 (실제 지수·시세) ----
+    for m in ("KR", "US"):
+        r = s.post(f"{BASE}/api/briefs/{m}")
+        if not check(f"브리핑 {m} 만들기", r.ok, r.text[:200] if not r.ok else ""):
+            continue
+        b = r.json()
+        idx_ok = [i for i in b["indexes"] if i["close"]]
+        check(f"브리핑 {m} 지수", len(idx_ok) == len(b["indexes"]),
+              ", ".join(f"{i['name']} {i['close']:,.2f} ({(i['change_pct'] or 0):+.2f}%, {i['bar_date']})" for i in idx_ok)
+              + (" / 못 받음: " + ", ".join(i["name"] for i in b["indexes"] if not i["close"]) if len(idx_ok) < len(b["indexes"]) else ""))
+        check(f"브리핑 {m} 관심종목·환율", all(x.get("close") for x in b["stocks"]) and b["fx"] and b["fx"]["rate"],
+              " · ".join(b["summary"]))
+    check("브리핑 목록", len(j(s.get(f"{BASE}/api/briefs"))["briefs"]) == 2)
+
     # ---- 내보내기·백업·알림 ----
     for kind, min_rows in [("signals", 2), ("orders", 4), ("requests", 1)]:
         r = s.get(f"{BASE}/api/export/{kind}.csv")
@@ -243,7 +257,7 @@ def screenshots(pin: str) -> None:
         page.fill("input[type=password]", pin)
         page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
-        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest"], 1):
+        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief"], 1):
             page.goto(f"{BASE}/#{tab}")
             page.wait_for_timeout(2500)
             page.screenshot(path=str(OUT / f"{i}_{tab.replace('/', '_')}.png"), full_page=True)
