@@ -176,6 +176,19 @@ class PublicProvider:
             self.cache.write(key, {"date": today, "table": table})
             return table
 
+    def flows(self, ticker: str, market: str) -> list[dict]:
+        """국내 종목 투자자별 일별 순매수 원본 행 (네이버 증권 모바일). 미국은 빈 목록."""
+        if market != "KR":
+            return []
+        import requests
+        r = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/trend", params={"pageSize": 30}, timeout=8,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, dict):     # 응답 모양이 바뀌어도 목록을 찾아 본다
+            data = next((v for v in data.values() if isinstance(v, list)), [])
+        return data if isinstance(data, list) else []
+
     @staticmethod
     def sector_one(ticker: str, market: str) -> dict | None:
         """S&P 500 밖 미국 종목: yfinance 종목 정보의 섹터."""

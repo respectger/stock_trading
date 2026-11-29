@@ -1237,6 +1237,7 @@ function renderScreen(d) {
       ${c.stop == null ? `<div class="muted small">신호 카드 확인 불가</div>` : `<div class="small">진입 ${fmtPrice(c.entry_low, cur)}~${fmtPrice(c.entry_high, cur)} · 손절 ${fmtPrice(c.stop, cur)} (-${c.stop_pct.toFixed(1)}%) · 목표 ${fmtPrice(c.target, cur)} (+${c.target_pct.toFixed(1)}%, ${esc(c.target_basis)}) · 최대 ${c.max_days}거래일
         · R:R ${r.rr == null ? "-" : r.rr.toFixed(2)} · <b>${esc(c.decision)}</b></div>`}
       ${c.falsify ? `<div class="muted small">반증: ${esc(c.falsify)}</div>` : ""}
+      ${c.flows ? `<div class="muted small">수급: ${esc(c.flows.text)}${c.flows.both_buying ? " · 외국인·기관 동반 순매수" : ""}</div>` : ""}
       <div class="muted small">리스크 점검: ${r.ok ? `통과, 제안 ${r.qty}주 (모의 계좌 기준)` : `막힘 · ${(r.problems || []).map(esc).join(" ")}`} · 확신도 ${esc(c.confidence)} (${esc(c.confidence_why)})</div>
       <div class="muted small">${mdate(c.bar_date)} 봉 기준 · 20일 평균 거래대금 ${fmtPrice(c.amount20, cur)}</div>
       <div class="rule-actions">${c.in_watchlist ? `<span class="muted small">이미 관심종목</span>`
@@ -1621,6 +1622,13 @@ async function renderStock(market, ticker) {
           <span>${fmtPct(d.strength[`ret${n}`])} vs ${fmtPct(d.strength[`idx${n}`])} → <b class="${dirClass(d.strength[`rs${n}`])}">${d.strength[`rs${n}`] > 0 ? "+" : ""}${d.strength[`rs${n}`].toFixed(1)}%p</b></span></div>`).join("")
           + `<p class="muted small">상대강도 = 종목 수익률 - 지수 수익률. ${mdate(d.strength.bar_date)} 봉 기준, 지수 출처 ${esc(d.strength.index_source || "-")}.</p>` : `<p class="muted small">지수 대비 상대강도 확인 불가</p>`}
       </div>
+      ${market === "KR" ? `<div class="card"><h2>수급 (외국인·기관)</h2>
+        ${d.flows && d.flows.ok ? `<p class="small">${esc(d.flows.text)}${d.flows.summary.foreign_ratio != null ? ` · 외국인 보유 ${d.flows.summary.foreign_ratio.toFixed(1)}%` : ""}</p>
+          ${d.flows.summary.recent.slice().reverse().map((x) => `<div class="row small"><span>${esc(x.date)}</span>
+            <span>외국인 <span class="${dirClass(x.foreign)}">${x.foreign == null ? "-" : `${x.foreign > 0 ? "+" : ""}${Math.round(x.foreign).toLocaleString("ko-KR")}`}</span>
+            · 기관 <span class="${dirClass(x.institution)}">${x.institution == null ? "-" : `${x.institution > 0 ? "+" : ""}${Math.round(x.institution).toLocaleString("ko-KR")}`}</span></span></div>`).join("")}
+          <p class="muted small">단위 주. ${esc(d.flows.summary.from)}~${esc(d.flows.summary.to)} · 출처 ${esc(d.flows.source)} · ${hhmm(d.flows.fetched_at)} 조회${d.flows.stale ? " (이전 값)" : ""}. 수급은 근거 중 하나일 뿐이에요.</p>`
+          : `<p class="muted small">${esc((d.flows && d.flows.text) || "수급 확인 불가")}</p>`}</div>` : ""}
       <div class="card"><h2>지금 진입한다면 (신호 카드)</h2>
         <p class="muted small">조건 충족과 상관없이, 마지막 봉 기준으로 손절·목표·R:R을 계산해 본 거예요. R:R 1.5 미만이면 '매매 안 함'.</p>
         ${["swing", "short"].map((k) => d.cards && d.cards[k] ? `<details ${k === "swing" ? "open" : ""}><summary class="small">${k === "swing" ? "스윙" : "단기"} · ${esc(d.cards[k].decision)}</summary>

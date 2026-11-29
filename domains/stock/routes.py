@@ -21,6 +21,7 @@ from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
 from domains.stock import finder
+from domains.stock import flows as flows_mod
 from domains.stock.sector import SOURCES as SECTOR_SOURCES, SectorService
 from domains.stock import card as card_mod
 from domains.stock import indicators as ind
@@ -320,7 +321,35 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                     cards[style] = {"ok": False, "decision": "확인 불가", "reasons": [str(getattr(exc, "detail", exc))[:160]]}
         return {**view(it, res), "bars": bars[-120:], "session": mk.session_status(it["market"]),
                 "rules": rules, "ma20": ma[20], "ma60": ma[60], "cards": cards,
-                "sector": sectors.get(it["ticker"], it["market"]), "strength": strength(it["market"], bars)}
+                "sector": sectors.get(it["ticker"], it["market"]), "strength": strength(it["market"], bars),
+                "flows": flows_for(it["ticker"], it["market"])}
+
+    def flows_for(ticker: str, market: str) -> dict:
+        """외국인·기관 순매수 (국내만). 1시간 캐시. 실패하면 이전 값 또는 '확인 불가'."""
+        if market != "KR":
+            return {"ok": False, "text": "해당 없음 (미국 종목은 공개 수급 출처가 없어요)", "source": None}
+        fn = getattr(prices.provider, "flows", None)
+        if fn is None:
+            return {"ok": False, "text": "수급 확인 불가 (제공자 미지원)", "source": None}
+        key = f"flows_{market}_{ticker}"
+        cached = cache.read(key, None)
+        now = time.time()
+        if cached and now - cached["ts"] < 3600:
+            return cached["out"]
+        try:
+            days = flows_mod.parse(fn(ticker, market))
+            summ = flows_mod.summarize(days)
+            if not summ:
+                raise ValueError("받은 수급 데이터에서 외국인·기관 값을 찾지 못했어요")
+            out = {"ok": True, "summary": summ, "text": flows_mod.describe(summ), "source": flows_mod.SOURCE,
+                   "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+        except Exception as exc:
+            msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
+            if cached:
+                return {**cached["out"], "stale": True, "error": msg}
+            return {"ok": False, "text": f"수급 확인 불가 ({msg})", "source": flows_mod.SOURCE}
+        cache.write(key, {"ts": now, "out": out})
+        return out
 
     def strength(market: str, bars: list[dict]) -> dict | None:
         """지수 대비 상대강도 (20·60일 수익률 차이, %p). 지수: 국내 코스피, 미국 S&P 500."""
@@ -1273,6 +1302,10 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 c = scr.card(r, f, style, why, cd)
                 c["in_watchlist"] = (r["ticker"], m) in watched
                 c["sector"] = sec_of(r["ticker"])
+                if m == "KR":
+                    fl = flows_for(r["ticker"], m)
+                    c["flows"] = {"ok": fl["ok"], "text": fl["text"],
+                                  "both_buying": (fl.get("summary") or {}).get("both_buying")}
                 c["score"] = score
                 cands.append(c)
         now = now_fn().astimezone(mk.KST)

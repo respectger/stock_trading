@@ -309,6 +309,19 @@ def run(s: requests.Session, pin: str) -> None:
         check(f"섹터 분류 {m_}:{t_}", bool(sec.get("sector")), f"{sec.get('sector')} ({sec.get('source')})")
         check(f"지수 대비 상대강도 {m_}:{t_}", st_.get("rs60") is not None,
               f"60일 {st_.get('ret60', 0):+.1f}% vs {st_.get('index')} {st_.get('idx60', 0):+.1f}%")
+    fl = (j(s.get(f"{BASE}/api/stocks/KR/005930")).get("flows") or {})
+    raw_keys = ""
+    if not fl.get("ok"):   # 실패하면 원본 응답 모양을 남겨 고칠 수 있게
+        try:
+            import requests as rq
+            rr = rq.get("https://m.stock.naver.com/api/stock/005930/trend", params={"pageSize": 3}, timeout=8,
+                        headers={"User-Agent": "Mozilla/5.0"})
+            body = rr.json()
+            first = body[0] if isinstance(body, list) and body else body
+            raw_keys = f" · HTTP {rr.status_code}, 키 {list(first)[:15] if isinstance(first, dict) else type(first).__name__}"
+        except Exception as exc:
+            raw_keys = f" · 원본 확인 실패 {type(exc).__name__}"
+    check("수급 KR:005930 (외국인·기관 20일)", bool(fl.get("ok")), (fl.get("text") or "") + raw_keys)
     rs_ = j(s.post(f"{BASE}/api/risk/size", json={"ticker": "005930", "market": "KR", "stop": 150000, "target": 230000}))
     check("리스크 점검 섹터 30% 실제 계산", any(c_["name"] == "섹터 비중" for c_ in rs_.get("checks", [])), rs_.get("sector", ""))
     # ---- 시장 스크리닝 (실제 종목 목록 + 일봉) ----
