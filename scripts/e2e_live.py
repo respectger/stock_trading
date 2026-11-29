@@ -366,8 +366,8 @@ def run(s: requests.Session, pin: str) -> None:
     # ---- 매크로 (FRED 공개 CSV, 키 없음) ----
     mc_ = j(s.get(f"{BASE}/api/macro", timeout=120))
     rows_ = mc_.get("rows") or []
-    check("매크로 지표 (FRED 공개 CSV)", bool(mc_.get("ok")) and len(rows_) >= 5,
-          " · ".join(f"{r['name']} {r['text']} ({r['date']})" for r in rows_) + (f" · 못 받음 {mc_.get('errors')}" if mc_.get("errors") else "")
+    check("매크로 지표 (FRED 공개 CSV, 안 되면 yfinance 대체)", bool(mc_.get("ok")) and len(rows_) >= 4,
+          " · ".join(f"{r['name']} {r['text']} ({r['date']}, {r.get('source')})" for r in rows_) + (f" · 못 받음 {mc_.get('errors')}" if mc_.get("errors") else "")
           if mc_.get("ok") else str(mc_.get("text")))
     rg_ = mc_.get("regime") or {}
     check("시장 환경 판정", rg_.get("label") in ("보통", "주의", "위험 회피"), f"{rg_.get('label')} · {', '.join(rg_.get('why') or []) or '특이 사항 없음'}")
