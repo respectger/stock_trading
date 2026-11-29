@@ -1,0 +1,29 @@
+# 비밀 정보
+.env
+.env.*
+# 키 템플릿은 env.example (위 패턴에 걸리지 않으므로 커밋됨)
+secrets/
+
+# 데이터/캐시 (시세 포함, 외부 공유 금지)
+data/raw/*
+data/cache/*
+!data/raw/.gitkeep
+!data/cache/.gitkeep
+
+# 신호/복기 로그, 리포트 (필요 시 별도 백업)
+journal/signals/*
+journal/reviews/*
+reports/*
+!journal/signals/.gitkeep
+!journal/reviews/.gitkeep
+!reports/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# OS/기타
+.DS_Store
+*.log
