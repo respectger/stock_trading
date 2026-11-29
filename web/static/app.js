@@ -396,6 +396,10 @@ const TABS = {
         <p id="au-msg" class="error small" role="alert"></p></div>
       <div class="card"><h2>실계좌 전 검증 게이트 (12절)</h2><div id="au-gate"></div></div>
       <div class="card"><h2>보유 중 (자동)</h2><div id="au-open"></div></div>
+      <div class="card"><h2>게이트 통과 전략 찾기</h2>
+        <p class="muted small">관심종목(최대 20개) × 기본 전략 8개를 최근 5년으로 백테스트해, 검증·확인 구간이 모두 플러스인 후보만 보여줘요. 1~2분 걸릴 수 있어요.</p>
+        <button id="fd-run" class="small-btn">후보 찾기</button><p id="fd-msg" class="muted small"></p>
+        <div id="fd-out"></div></div>
       <div class="card"><h2>전략</h2><div id="au-strats"></div>
         <details><summary>전략 추가 (백테스트 통과해야 등록)</summary>
         <form id="au-form" class="add-form">
@@ -451,6 +455,24 @@ const TABS = {
           else await api(`/api/auto/strategies/${b.dataset.sid}`, { method: "PATCH", body: JSON.stringify({ enabled: b.dataset.act === "on" }) });
           await load();
         } catch (err) { alertInline(err.message); }
+      });
+      const showFinder = (f) => { $("#fd-out").innerHTML = renderFinder(f); };
+      try { showFinder(await api("/api/auto/finder")); } catch { /* 처음엔 없음 */ }
+      $("#fd-run").addEventListener("click", async () => {
+        $("#fd-run").disabled = true; $("#fd-msg").textContent = "백테스트 중… (화면을 닫지 마세요)";
+        try { showFinder(await api("/api/auto/finder", { method: "POST", body: JSON.stringify({ years: 5 }) })); $("#fd-msg").textContent = ""; }
+        catch (err) { $("#fd-msg").textContent = err.message; }
+        $("#fd-run").disabled = false;
+      });
+      $("#fd-out").addEventListener("click", async (e) => {
+        const b = e.target.closest("button[data-cand]");
+        if (!b) return;
+        const c = JSON.parse(b.dataset.cand);
+        b.disabled = true; b.textContent = "등록 중…";
+        try {
+          await api("/api/auto/strategies", { method: "POST", body: JSON.stringify({ ticker: c.ticker, market: c.market, ...c.params, years: 5 }) });
+          b.textContent = "등록됨"; await load();
+        } catch (err) { b.textContent = "등록"; b.disabled = false; alertInline(err.message); }
       });
       $("#au-set").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -1108,6 +1130,25 @@ function renderAuto(d) {
     <div class="rule"><div class="rule-top"><span><b>${esc(AUTO_ACT[e.action] || e.action)}</b> ${esc(e.name || "")}</span>
       <span class="muted small">${esc((e.at || "").slice(5, 16).replace("T", " "))}</span></div>
       <div class="muted small">${esc(e.detail)}</div></div>`).join("") : `<p class="muted small">아직 기록이 없어요.</p>`;
+}
+
+function renderFinder(f) {
+  if (!f || !f.tested) return `<p class="muted small">아직 찾은 적이 없어요.</p>`;
+  const lv = { strong: ["강함", "on"], pass: ["게이트만 통과", "warnpill"] };
+  const cands = f.candidates.map((c) => {
+    const r = c.result, [t, cls] = lv[r.level] || ["-", ""];
+    const data = esc(JSON.stringify({ ticker: c.ticker, market: c.market, params: c.params }));
+    return `<div class="rule"><div class="rule-top"><div><b>${esc(c.name)}</b> <span class="muted small">${esc(c.label)}</span></div>
+      <span class="pill ${cls}">${t}</span></div>
+      <div class="muted small">검증 ${fmtPct(r.in_sample_pct)} · 확인 ${fmtPct(r.out_sample_pct)} · 전체 ${fmtPct(r.full_pct)} (보유만 ${fmtPct(r.buy_hold_pct)}) · 거래 ${r.trades}건 · MDD ${fmtPct(r.mdd_pct)} · 주변값 ${r.grid_positive}/9</div>
+      ${r.reasons.length ? `<div class="muted small">약점: ${r.reasons.map(esc).join(" ")}</div>` : ""}
+      <div class="rule-actions"><button class="secondary small-btn" data-cand="${data}">등록</button></div></div>`;
+  }).join("");
+  const presets = f.by_preset.map((p) => `<tr><th>${esc(p.label)}</th><td>${p.passed}/${p.tested}</td></tr>`).join("");
+  return `<p class="small">${esc(f.created_at.slice(5, 16).replace("T", " "))} · ${f.tested}개 시험 · 통과 ${f.passed} · 강함 ${f.strong}</p>
+    ${cands || `<p class="muted small">게이트를 통과한 후보가 없어요. 기본값은 '매매 안 함'이에요.</p>`}
+    <details><summary class="small">전략별 통과 비율</summary><div class="tablewrap"><table class="bt"><tbody>${presets}</tbody></table></div></details>
+    ${f.notes.map((n) => `<p class="muted small">${esc(n)}</p>`).join("")}`;
 }
 
 // ---- 모의 주문 표시 ----

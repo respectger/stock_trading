@@ -20,6 +20,7 @@ from domains.stock import risk
 from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
+from domains.stock import finder
 from domains.stock.prices import INDEXES
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
@@ -142,6 +143,11 @@ class AutoSettingsBody(BaseModel):
 
 class AutoStrategyBody(BacktestBody):
     pass
+
+
+class FinderBody(BaseModel):
+    years: int = Field(5, ge=3, le=10)
+    slippage_pct: float = Field(0.1, ge=0, le=5)
 
 
 class AutoTogglePatch(BaseModel):
@@ -1068,6 +1074,43 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             raise HTTPException(404, "전략을 찾을 수 없어요.")
         except OrderBlocked as exc:
             raise HTTPException(400, str(exc))
+
+    @router.get("/auto/finder")
+    def finder_last():
+        return store.read("auto_finder", None) or {"tested": 0, "candidates": [], "by_preset": [], "notes": []}
+
+    @router.post("/auto/finder")
+    def finder_run(body: FinderBody):
+        """관심종목 × 기본 전략 묶음을 백테스트해 게이트 통과 후보를 찾는다 (저장만, 등록은 사용자가)."""
+        items = load()[:BATCH_MAX]
+        if not items:
+            raise HTTPException(400, "관심종목을 먼저 추가하세요.")
+        rows = []
+        for it in items:
+            for p in finder.PRESETS:
+                b = BacktestBody(ticker=it["ticker"], market=it["market"], type=p["type"], value=p["value"],
+                                 n=p["n"], stop_pct=p["stop_pct"], target_pct=p["target_pct"],
+                                 max_days=p["max_days"], years=body.years, slippage_pct=body.slippage_pct)
+                row = {"ticker": it["ticker"], "market": it["market"], "name": it["name"], "preset": p["key"],
+                       "label": p["label"], "style": p["style"],
+                       "params": {k: p[k] for k in ("type", "value", "n", "stop_pct", "target_pct", "max_days")}}
+                try:
+                    rep_ = compute_backtest(it["ticker"], it["market"], b, p["value"], p["n"], single=False)
+                    row["result"] = finder.classify(rep_["metrics"], rep_["verdict"], rep_["grid"])
+                    row["rule_text"] = rep_["rule_text"]
+                    row["data"] = rep_["data"]
+                except Exception as exc:   # 한 종목 실패가 전체를 막지 않게
+                    row["result"], row["error"] = None, str(getattr(exc, "detail", exc))[:160]
+                rows.append(row)
+        now = now_fn().astimezone(mk.KST)
+        out = {**finder.summarize(rows), "created_at": now.isoformat(timespec="seconds"),
+               "params": {"years": body.years, "slippage_pct": body.slippage_pct},
+               "disclaimer": BT_DISCLAIMER}
+        store.write("auto_finder", out)
+        Store(journal_root / "auto").append_jsonl(now.date().isoformat(), {
+            "event": "auto_finder_run", "at": out["created_at"], "tested": out["tested"], "passed": out["passed"],
+            "strong": out["strong"], "params": out["params"]})
+        return out
 
     @router.post("/auto/run")
     def auto_run():
