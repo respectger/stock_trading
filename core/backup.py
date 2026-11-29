@@ -11,7 +11,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-EXCLUDE = {"session_secret.bin"}
+EXCLUDE = {"session_secret.bin", "vapid_private.pem", "push_subscriptions.json"}
 
 
 def make_zip(app_dir: Path, journal_dir: Path, root: Path) -> tuple[bytes, list[str]]:

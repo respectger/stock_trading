@@ -418,6 +418,18 @@ const TABS = {
         <button type="submit">저장</button>
         <p id="os-msg" class="muted small"></p>
       </form>
+      <div class="card" id="push-card">
+        <h2>휴대폰 알림</h2>
+        <div class="row"><span>이 기기</span><span id="p-state" class="muted">확인 중…</span></div>
+        <div class="dl">
+          <button type="button" id="p-on">알림 켜기</button>
+          <button type="button" class="secondary" id="p-test">테스트 알림</button>
+          <button type="button" class="secondary" id="p-off">이 기기 알림 끄기</button>
+        </div>
+        <p class="muted small">조건이 새로 충족되면 알려 드려요. PC 앱이 켜져 있어야 와요.
+          아이폰은 Safari에서 '홈 화면에 추가'한 앱으로 열어야 켤 수 있어요 (iOS 16.4 이상, Tailscale https 주소).</p>
+        <p id="p-msg" class="muted small"></p>
+      </div>
       <div class="card">
         <h2>내보내기·백업</h2>
         <div class="dl">
@@ -435,6 +447,7 @@ const TABS = {
         await api("/api/logout", { method: "POST" });
         showLogin();
       });
+      setupPush();
       api("/api/order-requests").then((d) => {
         $("#os-wl").value = d.settings.whitelist.join(", ");
         $("#os-n").value = d.settings.max_orders_per_day;
@@ -477,6 +490,69 @@ const TABS = {
     },
   },
 };
+
+// ---- 휴대폰 알림 (웹 푸시) ----
+function b64ToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+function pushSupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+function pushHint() {
+  if (!window.isSecureContext) return "https 주소(Tailscale)로 열어야 알림을 켤 수 있어요.";
+  const ios = /iPhone|iPad/.test(navigator.userAgent);
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone;
+  if (ios && !standalone) return "아이폰은 Safari 공유 버튼 → '홈 화면에 추가' 후 그 아이콘으로 열어 주세요.";
+  return "이 브라우저는 알림을 지원하지 않아요.";
+}
+async function currentSub() {
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function setupPush() {
+  const state = $("#p-state"), msg = $("#p-msg");
+  const show = async () => {
+    if (!pushSupported() || !window.isSecureContext) { state.textContent = "사용 불가"; msg.textContent = pushHint(); return; }
+    if (Notification.permission === "denied") { state.textContent = "차단됨"; msg.textContent = "브라우저(또는 휴대폰) 설정에서 이 사이트 알림을 허용해 주세요."; return; }
+    const sub = await currentSub().catch(() => null);
+    state.textContent = sub ? "켜짐" : "꺼짐";
+  };
+  $("#p-on").addEventListener("click", async () => {
+    msg.textContent = "";
+    try {
+      if (!pushSupported() || !window.isSecureContext) throw new Error(pushHint());
+      if ((await Notification.requestPermission()) !== "granted") throw new Error("알림 권한을 허용해야 켤 수 있어요.");
+      const { public_key } = await api("/api/push/key");
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(public_key) });
+      const label = /iPhone|iPad/.test(navigator.userAgent) ? "iPhone" : /Android/.test(navigator.userAgent) ? "Android" : "PC";
+      await api("/api/push/subscribe", { method: "POST", body: JSON.stringify({ subscription: sub.toJSON(), label }) });
+      msg.textContent = "켰어요. '테스트 알림'으로 확인해 보세요.";
+    } catch (err) { msg.textContent = err.message; }
+    show();
+  });
+  $("#p-test").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/push/test", { method: "POST" });
+      msg.textContent = r.sent ? `보냈어요 (${r.sent}대). 몇 초 안에 와요.` : "보내지 못했어요. 알림을 껐다 다시 켜 보세요.";
+    } catch (err) { msg.textContent = err.message; }
+  });
+  $("#p-off").addEventListener("click", async () => {
+    try {
+      const sub = await currentSub().catch(() => null);
+      if (sub) {
+        await api("/api/push/unsubscribe", { method: "POST", body: JSON.stringify({ endpoint: sub.endpoint }) });
+        await sub.unsubscribe();
+      }
+      msg.textContent = "이 기기 알림을 껐어요.";
+    } catch (err) { msg.textContent = err.message; }
+    show();
+  });
+  show();
+}
 
 // ---- 신호 표시 ----
 const STATUS = { met: ["충족", "on"], not_met: ["미충족", ""], no_data: ["데이터 부족", "warnpill"], off: ["꺼짐", "offpill"] };

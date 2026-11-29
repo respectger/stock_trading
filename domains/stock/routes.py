@@ -20,6 +20,7 @@ from domains.stock import risk
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
 from domains.stock.signals import SignalService
+from core.notify import PushService
 
 MAX_WATCHLIST = 30
 REFRESH_CHOICES = (1, 2, 3, 5, 10)
@@ -84,8 +85,17 @@ class MockSettingsBody(BaseModel):
     fee_pct_us: float = Field(ge=0, le=5)
 
 
+class PushSubBody(BaseModel):
+    subscription: dict
+    label: str = Field("", max_length=40)
+
+
+class PushEndpointBody(BaseModel):
+    endpoint: str = Field(..., max_length=1000)
+
+
 def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, background=False,
-             orders_dir=None) -> None:
+             orders_dir=None, push_session=None) -> None:
     """background=True 면 앱이 켜져 있는 동안 새로고침 주기마다 조건을 확인한다 (run.py 에서 켬)."""
     store: Store = app.state.store
     cache = Store(cache_dir or ROOT / "data" / "cache" / "prices")
@@ -98,7 +108,19 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                           ttl_seconds=lambda: refresh_minutes() * 60)
     app.state.prices = prices
     journal_root = Path(journal_dir).parent if journal_dir else ROOT / "journal"
-    signals = SignalService(store, Store(journal_dir or ROOT / "journal" / "signals"), prices)
+    push = PushService(store, Path(app.state.settings.data_dir) / "vapid_private.pem", push_session)
+    app.state.push = push
+
+    def notify(events: list[dict]) -> None:
+        if not push.subs():
+            return
+        for e in events[:5]:
+            push.send_async(f"{e['name']} 조건 충족", f"{e['rule']} · {e['detail']} (추천 아님)", "/#signals")
+        if len(events) > 5:
+            push.send_async("조건 충족 기록", f"그 밖에 {len(events) - 5}건이 더 있어요.", "/#signals")
+
+    signals = SignalService(store, Store(journal_dir or ROOT / "journal" / "signals"), prices,
+                            on_events=notify)
     app.state.signals = signals
     book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"))
     app.state.book = book
@@ -463,6 +485,29 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             store.write("app_settings", prev)
             raise HTTPException(400, f"이 시작 자금으로는 기존 기록이 맞지 않아요: {exc}")
         return book.settings()
+
+    # ---- 휴대폰 알림 (웹 푸시) ----
+    @router.get("/push/key")
+    def push_key():
+        return {"public_key": push.public_key, "count": len(push.subs())}
+
+    @router.post("/push/subscribe")
+    def push_subscribe(body: PushSubBody):
+        try:
+            return {"count": push.subscribe(body.subscription, body.label)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/push/unsubscribe")
+    def push_unsubscribe(body: PushEndpointBody):
+        push.unsubscribe(body.endpoint)
+        return {"count": len(push.subs())}
+
+    @router.post("/push/test")
+    def push_test():
+        if not push.subs():
+            raise HTTPException(400, "알림을 켠 기기가 없어요. 먼저 '알림 켜기'를 눌러 주세요.")
+        return push.send_all("테스트 알림", "알림이 잘 와요. 조건이 충족되면 이렇게 알려 드려요.", "/#signals")
 
     app.include_router(router)
 

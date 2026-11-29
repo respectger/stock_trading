@@ -20,10 +20,11 @@ MAX_EVENTS = 500
 
 
 class SignalService:
-    def __init__(self, store: Store, journal: Store, prices):
+    def __init__(self, store: Store, journal: Store, prices, on_events=None):
         self.store = store
         self.journal = journal
         self.prices = prices
+        self.on_events = on_events      # 새 기록이 생기면 부른다 (휴대폰 알림 등)
         self._lock = threading.Lock()
 
     # ---- 조건 ----
@@ -109,7 +110,12 @@ class SignalService:
                 self.store.write("signal_events", events[-MAX_EVENTS:])
                 for e in new_events:
                     self.journal.append_jsonl(e["at"][:10], e)
-            return views
+        if new_events and self.on_events:
+            try:
+                self.on_events(new_events)
+            except Exception:
+                pass                    # 알림 실패가 신호 기록을 막지 않게
+        return views
 
     def events(self, limit: int = 100) -> list[dict]:
         return list(reversed((self.store.read("signal_events", []) or [])[-limit:]))
