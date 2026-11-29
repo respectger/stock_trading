@@ -1,4 +1,4 @@
-// 내 주식 MVP 화면 (0단계: 로그인 + 탭 뼈대)
+// 내 주식 MVP 화면 (1단계: 관심종목 가격, 2단계: 조건 신호, 3단계: 모의 주문 기록)
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
@@ -14,7 +14,8 @@ async function api(path, options = {}) {
     throw new Error("로그인이 필요합니다.");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || `요청 실패 (${res.status})`);
+  if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail
+    : res.status === 422 ? "입력값을 확인하세요 (범위를 벗어났거나 비어 있어요)." : `요청 실패 (${res.status})`);
   return data;
 }
 
@@ -47,34 +48,338 @@ $("#login-form").addEventListener("submit", async (e) => {
   }
 });
 
-// ---- 탭 ----
+// ---- 숫자 표시 ----
+function fmtPrice(v, cur) {
+  if (v == null) return "-";
+  return cur === "KRW"
+    ? `${Math.round(v).toLocaleString("ko-KR")}원`
+    : `$${Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+function fmtPct(v) {
+  if (v == null) return "-";
+  return `${v > 0 ? "+" : ""}${v.toFixed(2)}%`;
+}
+function dirClass(v) { return v > 0 ? "up" : v < 0 ? "down" : ""; }
+function hhmm(iso) { return iso ? iso.slice(11, 16) : "-"; }
+function mdate(iso) { return iso ? iso.slice(5, 10).replace("-", "/") : "-"; }
+
+// 가격 아래 작은 글씨: 출처·기준
+function sourceLine(it) {
+  if (!it.ok) return `<span class="error">가격 못 가져옴: ${esc(it.error || "")}</span>`;
+  const stale = it.stale ? `<span class="warn">이전 값 (새로 받기 실패)</span> · ` : "";
+  return `${stale}${esc(it.source)} · ${mdate(it.quote.bar_date)} 봉 · ${hhmm(it.fetched_at)} 조회`;
+}
+
+let refreshTimer = null;
+function scheduleRefresh(minutes, fn) {
+  clearInterval(refreshTimer);
+  refreshTimer = setInterval(() => { if (!document.hidden) fn(); }, minutes * 60_000);
+}
+
 const TABS = {
   watchlist: {
     title: "관심종목",
     render: () => `
-      <div class="card">
-        <h2>관심종목 가격</h2>
-        <p class="muted">1단계에서 추가됩니다. 국내·미국 종목을 넣으면 현재가, 등락률,
-        가격 출처와 기준 시각이 이곳에 표시됩니다.</p>
-      </div>`,
+      <div id="sessions" class="sessions"></div>
+      <details class="card" id="add-card">
+        <summary>종목 추가</summary>
+        <form id="add-form" class="add-form">
+          <input id="add-ticker" placeholder="종목코드 (예: 005930, AAPL)" autocomplete="off" autocapitalize="characters" required>
+          <div class="two">
+            <select id="add-market">
+              <option value="AUTO">시장 자동</option><option value="KR">국내</option><option value="US">미국</option>
+            </select>
+            <input id="add-name" placeholder="이름 (비우면 자동)" maxlength="40">
+          </div>
+          <button type="submit" id="add-btn">추가</button>
+          <p id="add-msg" class="error small" role="alert"></p>
+        </form>
+      </details>
+      <div id="wl" class="card list"><p class="muted">불러오는 중…</p></div>
+      <div class="toolbar">
+        <span id="wl-note" class="muted small"></span>
+        <button class="secondary small-btn" id="wl-refresh">지금 새로고침</button>
+      </div>
+      <p class="muted small">무료 공개 데이터라 실시간이 아니며 지연될 수 있어요. 장 상태는 공휴일을 반영하지 않아요.</p>`,
+    after: async () => {
+      const load = async (force = false) => {
+        try {
+          const d = await api(`/api/watchlist${force ? "?force=true" : ""}`);
+          renderWatchlist(d);
+          scheduleRefresh(d.refresh_minutes, () => load(false));
+        } catch (err) {
+          $("#wl").innerHTML = `<p class="error">${esc(err.message)}</p>`;
+        }
+      };
+      $("#wl-refresh").addEventListener("click", async (e) => {
+        e.target.disabled = true; await load(true); e.target.disabled = false;
+      });
+      $("#add-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("#add-msg").textContent = "";
+        $("#add-btn").disabled = true;
+        $("#add-btn").textContent = "가격 확인 중…";
+        try {
+          await api("/api/watchlist", { method: "POST", body: JSON.stringify({
+            ticker: $("#add-ticker").value, market: $("#add-market").value, name: $("#add-name").value }) });
+          $("#add-form").reset();
+          await load(false);
+        } catch (err) {
+          $("#add-msg").textContent = err.message;
+        } finally {
+          $("#add-btn").disabled = false;
+          $("#add-btn").textContent = "추가";
+        }
+      });
+      await load(false);
+    },
   },
   signals: {
     title: "신호",
     render: () => `
-      <div class="card">
-        <h2>내 조건 신호</h2>
-        <p class="muted">2단계에서 추가됩니다. 직접 정한 조건(가격, 등락률, 이동평균,
-        거래량, RSI)이 맞으면 이곳에 기록됩니다. 종목 추천은 하지 않습니다.</p>
-      </div>`,
+      <details class="card" id="rule-card">
+        <summary>조건 추가</summary>
+        <form id="rule-form" class="add-form">
+          <select id="r-stock" required></select>
+          <select id="r-type"></select>
+          <div class="two">
+            <input id="r-value" type="number" step="any" inputmode="decimal" placeholder="값">
+            <input id="r-n" type="number" step="1" inputmode="numeric" placeholder="기간 N일">
+          </div>
+          <p id="r-hint" class="muted small"></p>
+          <button type="submit" id="r-btn">조건 추가</button>
+          <p id="r-msg" class="error small" role="alert"></p>
+        </form>
+      </details>
+      <div class="card"><h2>내 조건</h2><div id="rules"><p class="muted">불러오는 중…</p></div></div>
+      <div class="card"><h2>신호 기록</h2><div id="events"></div></div>
+      <p class="muted small">신호는 내가 정한 조건이 맞았다는 표시일 뿐 매수·매도 추천이 아니에요.
+        앱(검은 창)이 켜져 있는 동안 새로고침 주기마다 확인하고, 같은 조건은 하루(같은 날짜 봉)에 한 번만 기록해요.
+        장중에는 오늘 값이 계속 바뀌어서 충족 여부가 바뀔 수 있어요.</p>`,
+    after: async () => {
+      const load = async () => {
+        try {
+          const d = await api("/api/signals");
+          renderSignals(d);
+          return d;
+        } catch (err) {
+          $("#rules").innerHTML = `<p class="error">${esc(err.message)}</p>`;
+        }
+      };
+      const d = await load();
+      if (!d) return;
+      const sel = $("#r-stock");
+      sel.innerHTML = d.stocks.length
+        ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
+        : `<option value="">관심종목을 먼저 추가하세요</option>`;
+      const pre = sessionStorage.getItem("rulePreset");
+      if (pre) { sel.value = pre; sessionStorage.removeItem("rulePreset"); $("#rule-card").open = true; }
+      $("#r-type").innerHTML = Object.entries(d.types).map(([k, t]) => `<option value="${k}">${esc(t.label)}</option>`).join("");
+      const syncType = () => {
+        const t = d.types[$("#r-type").value];
+        $("#r-value").classList.toggle("hidden", !t.value);
+        $("#r-value").placeholder = t.value || "";
+        $("#r-n").classList.toggle("hidden", !t.n);
+        if (t.n) { $("#r-n").placeholder = `기간 N일 (기본 ${t.n[0]})`; $("#r-n").min = t.n[1]; $("#r-n").max = t.n[2]; }
+        $("#r-hint").textContent = t.n && t.value ? "" : t.n ? `N일 이동평균 (${t.n[1]}~${t.n[2]}일)` : "";
+      };
+      $("#r-type").addEventListener("change", syncType);
+      syncType();
+      $("#rule-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("#r-msg").textContent = "";
+        const [market, ticker] = sel.value.split("/");
+        if (!ticker) { $("#r-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        const num = (el) => (el.classList.contains("hidden") || el.value === "" ? null : Number(el.value));
+        $("#r-btn").disabled = true;
+        try {
+          await api("/api/signals/rules", { method: "POST", body: JSON.stringify({
+            ticker, market, type: $("#r-type").value, value: num($("#r-value")), n: num($("#r-n")) }) });
+          $("#r-value").value = ""; $("#r-n").value = "";
+          await load();
+        } catch (err) { $("#r-msg").textContent = err.message; }
+        finally { $("#r-btn").disabled = false; }
+      });
+      $("#rules").addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-act]");
+        if (!btn) return;
+        const id = btn.dataset.id;
+        try {
+          if (btn.dataset.act === "toggle") {
+            await api(`/api/signals/rules/${id}`, { method: "PATCH", body: JSON.stringify({ enabled: btn.dataset.on !== "1" }) });
+          } else if (btn.dataset.act === "del") {
+            if (btn.dataset.confirm !== "1") { btn.dataset.confirm = "1"; btn.textContent = "한 번 더"; return; }
+            await api(`/api/signals/rules/${id}`, { method: "DELETE" });
+          }
+          await load();
+        } catch (err) { alertInline(err.message); }
+      });
+      api("/api/settings").then((s) => scheduleRefresh(s.refresh_minutes, load)).catch(() => {});
+    },
   },
   orders: {
     title: "모의 주문",
     render: () => `
-      <div class="card">
-        <h2>모의 주문 기록</h2>
-        <p class="muted">3단계에서 추가됩니다. 실제 주문 없이 기록만 남기고,
-        현재가 기준 평가손익을 보여줍니다.</p>
-      </div>`,
+      <div class="mockbar">모의 주문 · 실제 주문은 나가지 않아요</div>
+      <div class="card" id="approve-card">
+        <div class="rule-top"><h2>승인 주문 (모의 모드)</h2><button class="small-btn" id="kill">-</button></div>
+        <div id="reqs"><p class="muted small">불러오는 중…</p></div>
+        <p class="muted small">요청 → PIN으로 승인 → 모의 체결. 한도 초과·화이트리스트 밖·하루 횟수 초과는 막혀요. 요청은 5분 뒤 만료돼요.</p>
+      </div>
+      <div class="card" id="pf"><p class="muted">불러오는 중…</p></div>
+      <details class="card" id="order-card">
+        <summary>모의 주문 입력</summary>
+        <form id="order-form" class="add-form">
+          <select id="o-stock" required></select>
+          <div class="seg">
+            <label><input type="radio" name="side" value="buy" checked><span>매수</span></label>
+            <label><input type="radio" name="side" value="sell"><span>매도</span></label>
+          </div>
+          <div class="two">
+            <input id="o-qty" type="number" min="1" step="1" inputmode="numeric" placeholder="수량(주)" required>
+            <input id="o-price" type="number" min="0" step="any" inputmode="decimal" placeholder="가격 (비우면 현재가)">
+          </div>
+          <div class="two">
+            <input id="o-stop" type="number" min="0" step="any" inputmode="decimal" placeholder="손절가 (매수 시)">
+            <input id="o-target" type="number" min="0" step="any" inputmode="decimal" placeholder="목표가 (매수 시)">
+          </div>
+          <button type="button" class="secondary" id="o-size">한도 안에서 수량 계산</button>
+          <div id="o-sizebox"></div>
+          <input id="o-memo" maxlength="100" placeholder="메모 (선택, 예: 20일선 돌파 확인)">
+          <button type="submit" id="o-btn">확인</button>
+          <p id="o-msg" class="error small" role="alert"></p>
+          <div id="o-preview"></div>
+        </form>
+      </details>
+      <div class="card"><h2>주문 기록</h2><div id="olog"></div></div>
+      <p class="muted small">수수료·세금은 설정에 넣은 비율로만 계산해요 (기본 0 = 미반영). 미국 주식은 주문 시점 환율로 원화 환산해요.
+        종목 10%·보유 8종목·현금 20% 한도는 경고만 하고 막지는 않아요.</p>`,
+    after: async () => {
+      const load = async () => {
+        try {
+          const d = await api("/api/orders");
+          renderOrders(d);
+          return d;
+        } catch (err) { $("#pf").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+      };
+      const loadReqs = async () => {
+        try { renderRequests(await api("/api/order-requests")); }
+        catch (err) { $("#reqs").innerHTML = `<p class="error small">${esc(err.message)}</p>`; }
+      };
+      const d = await load();
+      await loadReqs();
+      if (!d) return;
+      $("#kill").addEventListener("click", async () => {
+        const on = $("#kill").dataset.on !== "1";
+        let pin = "";
+        if (!on) {
+          pin = $("#kill-pin") ? $("#kill-pin").value : "";
+          if (!pin) {
+            $("#reqs").insertAdjacentHTML("afterbegin", `<div class="two" id="kill-box"><input id="kill-pin" type="password" inputmode="numeric" placeholder="끄려면 PIN"><span class="muted small">PIN 입력 후 다시 누르세요</span></div>`);
+            $("#kill-pin").focus();
+            return;
+          }
+        }
+        try { await api("/api/kill-switch", { method: "POST", body: JSON.stringify({ on, pin }) }); }
+        catch (err) { alertInline(err.message); }
+        await loadReqs();
+      });
+      $("#reqs").addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-req]");
+        if (!btn) return;
+        const id = btn.dataset.req;
+        try {
+          if (btn.dataset.act === "approve") {
+            const pin = document.querySelector(`#pin-${id}`).value;
+            if (!pin) { alertInline("승인하려면 PIN을 입력하세요."); return; }
+            await api(`/api/order-requests/${id}/approve`, { method: "POST", body: JSON.stringify({ pin }) });
+          } else {
+            await api(`/api/order-requests/${id}/reject`, { method: "POST" });
+          }
+        } catch (err) { alertInline(err.message); }
+        await loadReqs(); await load();
+      });
+      const sel = $("#o-stock");
+      sel.innerHTML = d.stocks.length
+        ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
+        : `<option value="">관심종목을 먼저 추가하세요</option>`;
+      const pre = sessionStorage.getItem("orderPreset");
+      if (pre) { sel.value = pre; sessionStorage.removeItem("orderPreset"); $("#order-card").open = true; }
+      let pending = null;
+      const body = () => {
+        const [market, ticker] = sel.value.split("/");
+        return { ticker, market, side: document.querySelector("input[name=side]:checked").value,
+          qty: Number($("#o-qty").value), price: $("#o-price").value === "" ? null : Number($("#o-price").value),
+          memo: $("#o-memo").value, stop: optNum("#o-stop"), target: optNum("#o-target") };
+      };
+      $("#o-size").addEventListener("click", async () => {
+        $("#o-msg").textContent = "";
+        const b = body();
+        if (!b.ticker) { $("#o-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        if (!b.stop || !b.target) { $("#o-msg").textContent = "손절가와 목표가를 넣어 주세요."; return; }
+        try {
+          const r = await api("/api/risk/size", { method: "POST", body: JSON.stringify({
+            ticker: b.ticker, market: b.market, entry: b.price, stop: b.stop, target: b.target }) });
+          $("#o-sizebox").innerHTML = riskBox(r);
+          if (r.ok) $("#o-qty").value = r.qty;
+        } catch (err) { $("#o-msg").textContent = err.message; }
+      });
+      $("#order-form").addEventListener("input", () => { pending = null; $("#o-preview").innerHTML = ""; });
+      $("#order-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("#o-msg").textContent = "";
+        const b = body();
+        if (!b.ticker) { $("#o-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        $("#o-btn").disabled = true;
+        try {
+          const pv = await api("/api/orders/preview", { method: "POST", body: JSON.stringify(b) });
+          pending = { ...b, price: pv.order.price };   // 확인한 가격 그대로 기록
+          const o = pv.order;
+          $("#o-preview").innerHTML = `
+            <div class="preview">
+              <div class="row"><span>${esc(o.name)} ${o.side === "buy" ? "매수" : "매도"}</span><b>${o.qty.toLocaleString("ko-KR")}주 × ${fmtPrice(o.price, o.currency)}</b></div>
+              ${o.market === "US" ? `<div class="row small"><span>환율 (USD/KRW)</span><span>${o.fx.toFixed(2)} · ${esc(o.fx_source || "")} ${hhmm(o.fx_at)}</span></div>` : ""}
+              <div class="row small"><span>비용 (수수료·세금)</span><span>${fmtPrice(o.cost_local, o.currency)}</span></div>
+              <div class="row"><span>${o.side === "buy" ? "필요 금액" : "받을 금액"} (원화)</span><b>${fmtPrice(pv.total_krw, "KRW")}</b></div>
+              <div class="row small"><span>가격 출처</span><span>${esc(o.price_source || "")} ${hhmm(o.price_at)}</span></div>
+              ${pv.risk ? `<div class="row small"><span>R:R · 손절 시 예상 손실</span><span>${pv.risk.rr.toFixed(2)} · ${fmtPrice(o.qty * pv.risk.loss_per_share_krw, "KRW")}</span></div>` : ""}
+              ${pv.warnings.map((w) => `<p class="warnbox">⚠ ${esc(w)}</p>`).join("")}
+              <div class="two"><button type="button" class="secondary" id="o-cancel">취소</button>
+                <button type="button" id="o-save">모의 기록하기</button></div>
+              <button type="button" class="secondary" id="o-request">승인 주문으로 요청 (PIN 승인 필요)</button>
+            </div>`;
+          $("#o-cancel").onclick = () => { pending = null; $("#o-preview").innerHTML = ""; };
+          $("#o-request").onclick = async () => {
+            if (!pending) return;
+            try {
+              await api("/api/order-requests", { method: "POST", body: JSON.stringify(pending) });
+              pending = null; $("#o-preview").innerHTML = ""; $("#o-sizebox").innerHTML = "";
+              await loadReqs();
+              $("#approve-card").scrollIntoView({ behavior: "smooth" });
+            } catch (err) { $("#o-msg").textContent = err.message; }
+          };
+          $("#o-save").onclick = async () => {
+            if (!pending) return;
+            $("#o-save").disabled = true;
+            try {
+              await api("/api/orders", { method: "POST", body: JSON.stringify(pending) });
+              pending = null;
+              $("#o-preview").innerHTML = "";
+              $("#o-qty").value = ""; $("#o-price").value = ""; $("#o-memo").value = "";
+              await load();
+            } catch (err) { $("#o-msg").textContent = err.message; $("#o-save").disabled = false; }
+          };
+        } catch (err) { $("#o-msg").textContent = err.message; }
+        finally { $("#o-btn").disabled = false; }
+      });
+      $("#olog").addEventListener("click", async (e) => {
+        const btn = e.target.closest("button[data-void]");
+        if (!btn) return;
+        if (btn.dataset.confirm !== "1") { btn.dataset.confirm = "1"; btn.textContent = "한 번 더"; return; }
+        try { await api(`/api/orders/${btn.dataset.void}/void`, { method: "POST" }); await load(); }
+        catch (err) { alertInline(err.message); }
+      });
+    },
   },
   settings: {
     title: "설정",
@@ -87,9 +392,54 @@ const TABS = {
       </div>
       <div class="card">
         <h2>기본값</h2>
-        <div class="row"><span>새로고침 주기</span><span id="s-refresh" class="muted">-</span></div>
-        <div class="row"><span>모의 시작 자금</span><span id="s-capital" class="muted">-</span></div>
-        <p class="muted small">값 변경 기능은 1~3단계에서 추가됩니다.</p>
+        <div class="row"><span>가격 새로고침 주기</span>
+          <select id="s-refresh" class="inline-select">
+            ${[1, 2, 3, 5, 10].map((m) => `<option value="${m}">${m}분</option>`).join("")}
+          </select></div>
+        <p class="muted small">주기가 짧을수록 최신 값에 가깝지만 데이터 출처에 요청이 많아져요.</p>
+        <p id="s-msg" class="muted small"></p>
+      </div>
+      <form class="card" id="mock-form">
+        <h2>모의 계좌</h2>
+        <label class="field"><span>시작 자금 (원)</span><input id="m-cap" type="number" min="1" step="1" inputmode="numeric"></label>
+        <label class="field"><span>국내 수수료 (%)</span><input id="m-fkr" type="number" min="0" max="5" step="any" inputmode="decimal"></label>
+        <label class="field"><span>국내 매도 세금 (%)</span><input id="m-tkr" type="number" min="0" max="5" step="any" inputmode="decimal"></label>
+        <label class="field"><span>미국 수수료 (%)</span><input id="m-fus" type="number" min="0" max="5" step="any" inputmode="decimal"></label>
+        <p class="muted small">비율은 쓰시는 증권사 앱에서 확인한 값을 넣으세요. 0이면 비용을 반영하지 않아요.
+          이미 기록한 주문의 비용은 바뀌지 않아요.</p>
+        <button type="submit">저장</button>
+        <p id="m-msg" class="muted small"></p>
+      </form>
+      <form class="card" id="os-form">
+        <h2>승인 주문 안전장치</h2>
+        <label class="field"><span>화이트리스트</span><input id="os-wl" placeholder="KR:005930, US:AAPL"></label>
+        <label class="field"><span>하루 주문 횟수</span><input id="os-n" type="number" min="1" max="20" step="1" inputmode="numeric"></label>
+        <p class="muted small">화이트리스트에 있는 종목만 승인 주문을 요청할 수 있어요. 지금은 모의 모드만 있어요.</p>
+        <button type="submit">저장</button>
+        <p id="os-msg" class="muted small"></p>
+      </form>
+      <div class="card" id="push-card">
+        <h2>휴대폰 알림</h2>
+        <div class="row"><span>이 기기</span><span id="p-state" class="muted">확인 중…</span></div>
+        <div class="dl">
+          <button type="button" id="p-on">알림 켜기</button>
+          <button type="button" class="secondary" id="p-test">테스트 알림</button>
+          <button type="button" class="secondary" id="p-off">이 기기 알림 끄기</button>
+        </div>
+        <p class="muted small">조건이 새로 충족되면 알려 드려요. PC 앱이 켜져 있어야 와요.
+          아이폰은 Safari에서 '홈 화면에 추가'한 앱으로 열어야 켤 수 있어요 (iOS 16.4 이상, Tailscale https 주소).</p>
+        <p id="p-msg" class="muted small"></p>
+      </div>
+      <div class="card">
+        <h2>내보내기·백업</h2>
+        <div class="dl">
+          <a class="btnlink" href="/api/export/signals.csv">신호 기록 CSV</a>
+          <a class="btnlink" href="/api/export/orders.csv">모의 주문 CSV</a>
+          <a class="btnlink" href="/api/export/requests.csv">승인 주문 요청 CSV</a>
+          <a class="btnlink" href="/api/backup.zip">전체 백업 (zip)</a>
+        </div>
+        <p class="muted small">CSV는 엑셀에서 바로 열려요. 백업에는 관심종목·조건·기록·설정이 들어 있고 PIN·키는 빠져요.
+          내 기기 보관용이며 외부에 공유하지 마세요.</p>
       </div>
       <button class="secondary" id="logout">로그아웃</button>`,
     after: async () => {
@@ -97,23 +447,332 @@ const TABS = {
         await api("/api/logout", { method: "POST" });
         showLogin();
       });
+      setupPush();
+      api("/api/order-requests").then((d) => {
+        $("#os-wl").value = d.settings.whitelist.join(", ");
+        $("#os-n").value = d.settings.max_orders_per_day;
+      }).catch(() => {});
+      $("#os-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await api("/api/order-settings", { method: "PUT", body: JSON.stringify({
+            whitelist: $("#os-wl").value.split(/[,\s]+/).filter(Boolean), max_orders_per_day: Number($("#os-n").value) }) });
+          $("#os-msg").textContent = "저장했어요.";
+        } catch (err) { $("#os-msg").textContent = err.message; }
+      });
+      $("#mock-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await api("/api/settings/mock", { method: "PUT", body: JSON.stringify({
+            mock_capital_krw: Number($("#m-cap").value), fee_pct_kr: Number($("#m-fkr").value || 0),
+            tax_pct_kr_sell: Number($("#m-tkr").value || 0), fee_pct_us: Number($("#m-fus").value || 0) }) });
+          $("#m-msg").textContent = "저장했어요.";
+        } catch (err) { $("#m-msg").textContent = err.message; }
+      });
+      $("#s-refresh").addEventListener("change", async (e) => {
+        try {
+          await api(`/api/settings/refresh?minutes=${e.target.value}`, { method: "PUT" });
+          $("#s-msg").textContent = "저장했어요.";
+        } catch (err) { $("#s-msg").textContent = err.message; }
+      });
       try {
         const h = await api("/api/health");
         $("#s-health").textContent = "정상";
         $("#s-time").textContent = h.time.replace("T", " ").slice(0, 19);
         $("#s-ver").textContent = h.version;
         const s = await api("/api/settings");
-        $("#s-refresh").textContent = `${s.refresh_minutes}분`;
-        $("#s-capital").textContent = `${Number(s.mock_capital_krw).toLocaleString("ko-KR")}원`;
+        $("#s-refresh").value = String(s.refresh_minutes);
+        $("#m-cap").value = s.mock_capital_krw; $("#m-fkr").value = s.fee_pct_kr;
+        $("#m-tkr").value = s.tax_pct_kr_sell; $("#m-fus").value = s.fee_pct_us;
       } catch (err) {
-        $("#s-health").textContent = esc(err.message);
+        $("#s-health").textContent = err.message;
       }
     },
   },
 };
 
+// ---- 휴대폰 알림 (웹 푸시) ----
+function b64ToBytes(s) {
+  const pad = "=".repeat((4 - (s.length % 4)) % 4);
+  const raw = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+}
+function pushSupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+function pushHint() {
+  if (!window.isSecureContext) return "https 주소(Tailscale)로 열어야 알림을 켤 수 있어요.";
+  const ios = /iPhone|iPad/.test(navigator.userAgent);
+  const standalone = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone;
+  if (ios && !standalone) return "아이폰은 Safari 공유 버튼 → '홈 화면에 추가' 후 그 아이콘으로 열어 주세요.";
+  return "이 브라우저는 알림을 지원하지 않아요.";
+}
+async function currentSub() {
+  const reg = await navigator.serviceWorker.ready;
+  return reg.pushManager.getSubscription();
+}
+async function setupPush() {
+  const state = $("#p-state"), msg = $("#p-msg");
+  const show = async () => {
+    if (!pushSupported() || !window.isSecureContext) { state.textContent = "사용 불가"; msg.textContent = pushHint(); return; }
+    if (Notification.permission === "denied") { state.textContent = "차단됨"; msg.textContent = "브라우저(또는 휴대폰) 설정에서 이 사이트 알림을 허용해 주세요."; return; }
+    const sub = await currentSub().catch(() => null);
+    state.textContent = sub ? "켜짐" : "꺼짐";
+  };
+  $("#p-on").addEventListener("click", async () => {
+    msg.textContent = "";
+    try {
+      if (!pushSupported() || !window.isSecureContext) throw new Error(pushHint());
+      if ((await Notification.requestPermission()) !== "granted") throw new Error("알림 권한을 허용해야 켤 수 있어요.");
+      const { public_key } = await api("/api/push/key");
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(public_key) });
+      const label = /iPhone|iPad/.test(navigator.userAgent) ? "iPhone" : /Android/.test(navigator.userAgent) ? "Android" : "PC";
+      await api("/api/push/subscribe", { method: "POST", body: JSON.stringify({ subscription: sub.toJSON(), label }) });
+      msg.textContent = "켰어요. '테스트 알림'으로 확인해 보세요.";
+    } catch (err) { msg.textContent = err.message; }
+    show();
+  });
+  $("#p-test").addEventListener("click", async () => {
+    try {
+      const r = await api("/api/push/test", { method: "POST" });
+      msg.textContent = r.sent ? `보냈어요 (${r.sent}대). 몇 초 안에 와요.` : "보내지 못했어요. 알림을 껐다 다시 켜 보세요.";
+    } catch (err) { msg.textContent = err.message; }
+  });
+  $("#p-off").addEventListener("click", async () => {
+    try {
+      const sub = await currentSub().catch(() => null);
+      if (sub) {
+        await api("/api/push/unsubscribe", { method: "POST", body: JSON.stringify({ endpoint: sub.endpoint }) });
+        await sub.unsubscribe();
+      }
+      msg.textContent = "이 기기 알림을 껐어요.";
+    } catch (err) { msg.textContent = err.message; }
+    show();
+  });
+  show();
+}
+
+// ---- 신호 표시 ----
+const STATUS = { met: ["충족", "on"], not_met: ["미충족", ""], no_data: ["데이터 부족", "warnpill"], off: ["꺼짐", "offpill"] };
+function ruleRow(r, withName = true) {
+  const [label, cls] = STATUS[r.status] || ["-", ""];
+  const src = r.fetched_at ? ` · ${hhmm(r.fetched_at)} 조회${r.stale ? " (이전 값)" : ""}` : "";
+  return `
+    <div class="rule">
+      <div class="rule-top">
+        <div>${withName ? `<b>${esc(r.name)}</b> ` : ""}<span class="muted small">${esc(r.ticker)}</span></div>
+        <span class="pill ${cls}">${label}</span>
+      </div>
+      <div>${esc(r.text)}</div>
+      <div class="muted small">${esc(r.detail || "")}${r.bar_date ? ` · ${mdate(r.bar_date)} 봉` : ""}${src}</div>
+      ${withName ? `<div class="rule-actions">
+        <button class="secondary small-btn" data-act="toggle" data-id="${r.id}" data-on="${r.enabled ? 1 : 0}">${r.enabled ? "끄기" : "켜기"}</button>
+        <button class="secondary small-btn danger" data-act="del" data-id="${r.id}">삭제</button></div>` : ""}
+    </div>`;
+}
+function renderSignals(d) {
+  $("#rules").innerHTML = d.rules.length ? d.rules.map((r) => ruleRow(r)).join("")
+    : `<p class="muted">아직 조건이 없어요. 위의 <b>조건 추가</b>에서 만들어 보세요.</p>`;
+  if (!d.rules.length && d.stocks.length) $("#rule-card").open = true;
+  $("#events").innerHTML = d.events.length ? d.events.map((e) => `
+      <div class="row small"><div><b>${esc(e.name)}</b> ${esc(e.rule)}<div class="muted">${esc(e.detail)}</div></div>
+        <span class="muted nowrap">${e.at.slice(5, 16).replace("T", " ")}</span></div>`).join("")
+    : `<p class="muted small">아직 기록된 신호가 없어요.</p>`;
+}
+function alertInline(msg) {
+  const el = document.createElement("p");
+  el.className = "error small"; el.textContent = msg;
+  $("#view").prepend(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+// ---- 리스크 점검 표시 ----
+function optNum(sel) { const v = $(sel).value; return v === "" ? null : Number(v); }
+function riskBox(r) {
+  const cur = r.currency;
+  return `
+    <div class="preview">
+      <div class="row"><span>제안 수량</span><b>${r.ok ? `${r.qty.toLocaleString("ko-KR")}주` : "매매 안 함"}</b></div>
+      <div class="row small"><span>진입 · 손절 · 목표</span><span>${fmtPrice(r.entry, cur)} · ${fmtPrice(r.stop, cur)} · ${fmtPrice(r.target, cur)}</span></div>
+      <div class="row small"><span>R:R (비용 반영)</span><span class="${r.rr >= r.limits.min_rr ? "" : "error"}">${r.rr.toFixed(2)} (최소 ${r.limits.min_rr})</span></div>
+      <div class="row small"><span>손절 시 예상 손실</span><span>${fmtPrice(r.expected_loss_krw, "KRW")} (계좌 ${(r.expected_loss_krw / r.equity_krw * 100).toFixed(2)}%)</span></div>
+      ${r.checks.map((c) => `<div class="row small"><span>${esc(c.name)} (${esc(c.limit)})${c.name === r.binding ? " ◀" : ""}</span><span>최대 ${c.max_qty.toLocaleString("ko-KR")}주</span></div>`).join("")}
+      <div class="row small muted"><span>섹터 30%</span><span>${esc(r.sector)}</span></div>
+      ${r.fx ? `<div class="row small muted"><span>환율</span><span>${r.fx.toFixed(2)}</span></div>` : ""}
+      ${r.blocked.map((w) => `<p class="warnbox">⛔ ${esc(w)}</p>`).join("")}
+      <p class="muted small">${esc(r.note)}</p>
+    </div>`;
+}
+
+// ---- 승인 주문 표시 ----
+const REQ_STATUS = { pending: "승인 대기", filled_mock: "모의 체결", rejected: "거절", expired: "만료", blocked: "차단", cancelled: "취소" };
+function renderRequests(d) {
+  const s = d.settings;
+  const kill = $("#kill");
+  kill.dataset.on = s.kill_switch ? "1" : "0";
+  kill.textContent = s.kill_switch ? "주문 중지됨 · 해제" : "긴급 중지";
+  kill.className = `small-btn nowrap ${s.kill_switch ? "killon" : "secondary danger"}`;
+  const head = `<p class="muted small">화이트리스트: ${s.whitelist.length ? s.whitelist.map(esc).join(", ") : "없음 (설정에서 추가)"} · 하루 ${s.max_orders_per_day}회</p>`;
+  const rows = d.requests.slice(0, 10).map((r) => {
+    const o = r.order;
+    const pendingUi = r.status === "pending" ? `
+      <div class="two"><input id="pin-${r.id}" type="password" inputmode="numeric" placeholder="PIN">
+        <button class="small-btn" data-req="${r.id}" data-act="approve">승인</button></div>
+      <button class="secondary small-btn" data-req="${r.id}" data-act="reject">거절</button>
+      <span class="muted small">만료 ${hhmm(r.expires_at)}</span>` : "";
+    return `
+      <div class="rule">
+        <div class="rule-top"><div><b class="${o.side === "buy" ? "up" : "down"}">${o.side === "buy" ? "매수" : "매도"}</b> ${esc(o.name)}
+          ${o.qty.toLocaleString("ko-KR")}주 × ${fmtPrice(o.price, o.currency)}</div>
+          <span class="pill ${r.status === "pending" ? "on" : r.status === "filled_mock" ? "" : "warnpill"}">${REQ_STATUS[r.status] || r.status}</span></div>
+        <div class="muted small">${r.created_at.slice(5, 16).replace("T", " ")}${o.stop ? ` · 손절 ${fmtPrice(o.stop, o.currency)} · 목표 ${fmtPrice(o.target, o.currency)}` : ""}${r.risk ? ` · R:R ${r.risk.rr.toFixed(2)}` : ""}${r.reason ? ` · ${esc(r.reason)}` : ""}</div>
+        ${pendingUi}
+      </div>`;
+  }).join("");
+  $("#reqs").innerHTML = head + (rows || `<p class="muted small">요청이 없어요. 아래 모의 주문 입력에서 <b>승인 주문으로 요청</b>을 누르세요.</p>`);
+}
+
+// ---- 모의 주문 표시 ----
+function krw(v) { return v == null ? "확인 불가" : fmtPrice(v, "KRW"); }
+function signed(v) { return v == null ? "확인 불가" : `${v > 0 ? "+" : ""}${fmtPrice(v, "KRW")}`; }
+function renderOrders(d) {
+  const p = d.portfolio;
+  if (p.error) { $("#pf").innerHTML = `<p class="error">${esc(p.error)}</p>`; }
+  else {
+    const unreal = p.rows.reduce((a, r) => (a == null || r.pnl_krw == null ? null : a + r.pnl_krw), 0);
+    $("#pf").innerHTML = `
+      <h2>모의 계좌</h2>
+      <div class="row"><span>평가 총액</span><b>${krw(p.equity_krw)}</b></div>
+      <div class="row"><span>현금</span><span>${krw(p.cash_krw)}${p.cash_pct != null ? ` (${p.cash_pct.toFixed(1)}%)` : ""}</span></div>
+      <div class="row"><span>평가손익</span><span class="${dirClass(unreal)}">${signed(unreal)}</span></div>
+      <div class="row"><span>실현손익</span><span class="${dirClass(p.realized_krw)}">${signed(p.realized_krw)}</span></div>
+      <div class="row small muted"><span>비용 합계 · 시작 자금</span><span>${krw(p.costs_krw)} · ${krw(p.settings.mock_capital_krw)}</span></div>
+      ${p.fx ? `<div class="row small muted"><span>환율 USD/KRW</span><span>${p.fx.rate ? p.fx.rate.toFixed(2) : "확인 불가"} · ${esc(p.fx.source || "")} ${hhmm(p.fx.at)}</span></div>` : ""}
+      ${p.unpriced.length ? `<p class="warnbox">현재가를 못 가져온 종목: ${p.unpriced.map(esc).join(", ")}</p>` : ""}
+      ${p.rows.length ? `<h2 class="mt">보유</h2>` + p.rows.map((r) => `
+        <div class="rule">
+          <div class="rule-top"><b>${esc(r.name)}</b><span class="${dirClass(r.pnl_krw)}">${r.pnl_pct == null ? "-" : fmtPct(r.pnl_pct)}</span></div>
+          <div class="muted small">${r.qty.toLocaleString("ko-KR")}주 · 평균 ${fmtPrice(r.avg_local, r.currency)} · 현재 ${fmtPrice(r.price, r.currency)}
+            · 비중 ${r.weight_pct == null ? "-" : r.weight_pct.toFixed(1) + "%"}${r.weight_pct > d.limits.position_pct ? " ⚠" : ""}</div>
+          <div class="small">평가손익 <span class="${dirClass(r.pnl_krw)}">${signed(r.pnl_krw)}</span></div>
+        </div>`).join("") : `<p class="muted small mt">보유 중인 모의 종목이 없어요.</p>`}`;
+  }
+  $("#olog").innerHTML = d.orders.length ? d.orders.map((o) => `
+    <div class="row small ${o.voided ? "voided" : ""}">
+      <div><b class="${o.side === "buy" ? "up" : "down"}">${o.side === "buy" ? "매수" : "매도"}</b> ${esc(o.name)}
+        ${o.qty.toLocaleString("ko-KR")}주 × ${fmtPrice(o.price, o.currency)}
+        <div class="muted">${o.at.slice(5, 16).replace("T", " ")}${o.memo ? ` · ${esc(o.memo)}` : ""}${o.voided ? " · 취소됨" : ""}</div></div>
+      ${o.voided ? "" : `<button class="secondary small-btn" data-void="${o.id}">기록 취소</button>`}
+    </div>`).join("") : `<p class="muted small">아직 모의 주문 기록이 없어요.</p>`;
+  if (!d.orders.length && d.stocks.length) $("#order-card").open = true;
+}
+
+function renderWatchlist(d) {
+  $("#sessions").innerHTML = Object.values(d.sessions).map((s) =>
+    `<span class="pill ${s.state === "open" ? "on" : ""}">${s.market === "KR" ? "국내" : "미국"} ${esc(s.label)}</span>`).join("");
+  $("#wl-note").textContent = `${d.refresh_minutes}분마다 자동 새로고침`;
+  if (!d.items.length) {
+    $("#wl").innerHTML = `<p class="muted">관심종목이 없어요. 위의 <b>종목 추가</b>를 눌러 넣어 보세요.</p>`;
+    $("#add-card").open = true;
+    return;
+  }
+  $("#wl").innerHTML = d.items.map((it) => {
+    const q = it.ok ? it.quote : null;
+    return `
+      <a class="item" href="#stock/${it.market}/${encodeURIComponent(it.ticker)}">
+        <div class="item-main">
+          <div><b>${esc(it.name)}</b> <span class="muted small">${esc(it.ticker)} · ${it.market === "KR" ? "국내" : "미국"}</span>
+            ${it.signals_met ? `<span class="badge">신호 ${it.signals_met}</span>` : ""}</div>
+          <div class="price-col">
+            <b>${q ? fmtPrice(q.price, it.currency) : "-"}</b>
+            <span class="${q ? dirClass(q.change) : ""}">${q ? fmtPct(q.change_pct) : ""}</span>
+          </div>
+        </div>
+        <div class="muted small src">${sourceLine(it)}</div>
+      </a>`;
+  }).join("");
+}
+
+// ---- 종목 상세 ----
+function chartSvg(bars, cur) {
+  if (bars.length < 2) return `<p class="muted">차트를 그릴 데이터가 부족해요.</p>`;
+  const W = 320, H = 140, P = 4;
+  const closes = bars.map((b) => b.close);
+  const min = Math.min(...closes), max = Math.max(...closes), span = max - min || 1;
+  const pts = closes.map((c, i) =>
+    `${(P + (i / (closes.length - 1)) * (W - 2 * P)).toFixed(1)},${(H - P - ((c - min) / span) * (H - 2 * P)).toFixed(1)}`).join(" ");
+  const up = closes[closes.length - 1] >= closes[0];
+  return `
+    <svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="종가 차트">
+      <polyline points="${pts}" fill="none" stroke="var(${up ? "--up" : "--down"})" stroke-width="2" stroke-linejoin="round"/>
+    </svg>
+    <div class="row small muted"><span>${mdate(bars[0].date)} ~ ${mdate(bars[bars.length - 1].date)} 종가</span>
+      <span>최저 ${fmtPrice(min, cur)} · 최고 ${fmtPrice(max, cur)}</span></div>`;
+}
+
+async function renderStock(market, ticker) {
+  $("#title").textContent = "종목 상세";
+  $("#view").innerHTML = `<p class="muted">불러오는 중…</p>`;
+  try {
+    const d = await api(`/api/stocks/${market}/${encodeURIComponent(ticker)}`);
+    const q = d.ok ? d.quote : null;
+    const recent = d.bars.slice(-5).reverse();
+    $("#title").textContent = d.name;
+    $("#view").innerHTML = `
+      <a href="#watchlist" class="back">‹ 관심종목</a>
+      <div class="card">
+        <div class="muted small">${esc(d.ticker)} · ${market === "KR" ? "국내" : "미국"} · ${esc(d.session.label)}</div>
+        <div class="big">${q ? fmtPrice(q.price, d.currency) : "-"}
+          <span class="${q ? dirClass(q.change) : ""}">${q ? `${fmtPct(q.change_pct)}` : ""}</span></div>
+        <div class="muted small">${sourceLine(d)}</div>
+      </div>
+      <div class="card">${chartSvg(d.bars, d.currency)}</div>
+      <div class="card">
+        <h2>최근 5일</h2>
+        ${recent.map((b) => `<div class="row small"><span>${b.date}</span>
+          <span>${fmtPrice(b.close, d.currency)} · 거래량 ${b.volume == null ? "-" : Math.round(b.volume).toLocaleString("ko-KR")}</span></div>`).join("")}
+      </div>
+      <div class="card">
+        <h2>이 종목의 조건</h2>
+        ${d.rules.length ? d.rules.map((r) => ruleRow(r, false)).join("") : `<p class="muted small">걸어 둔 조건이 없어요.</p>`}
+        <button class="secondary small-btn" id="add-rule">조건 추가하러 가기</button>
+      </div>
+      <button id="mock-order">이 종목 모의 주문</button>
+      <button class="secondary danger" id="del">관심종목에서 삭제 (이 종목의 조건도 삭제)</button>`;
+    $("#mock-order").addEventListener("click", () => {
+      sessionStorage.setItem("orderPreset", `${market}/${ticker}`);
+      location.hash = "#orders";
+    });
+    $("#add-rule").addEventListener("click", () => {
+      sessionStorage.setItem("rulePreset", `${market}/${ticker}`);
+      location.hash = "#signals";
+    });
+    $("#del").addEventListener("click", async () => {
+      if ($("#del").dataset.confirm !== "1") {
+        $("#del").dataset.confirm = "1";
+        $("#del").textContent = "한 번 더 누르면 삭제돼요";
+        return;
+      }
+      await api(`/api/watchlist/${market}/${encodeURIComponent(ticker)}`, { method: "DELETE" });
+      location.hash = "#watchlist";
+    });
+  } catch (err) {
+    $("#view").innerHTML = `<a href="#watchlist" class="back">‹ 관심종목</a><p class="error">${esc(err.message)}</p>`;
+  }
+}
+
 function route() {
-  const key = (location.hash || "#watchlist").slice(1);
+  clearInterval(refreshTimer);
+  const hash = (location.hash || "#watchlist").slice(1);
+  if (hash.startsWith("stock/")) {
+    const [, market, ticker] = hash.split("/");
+    document.querySelectorAll(".tabbar a").forEach((a) => a.classList.toggle("active", a.dataset.tab === "watchlist"));
+    renderStock(market, decodeURIComponent(ticker || ""));
+    return;
+  }
+  const key = hash;
   const tab = TABS[key] || TABS.watchlist;
   $("#title").textContent = tab.title;
   $("#view").innerHTML = tab.render();

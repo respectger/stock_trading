@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from core.config import load_settings
 from core.store import Store
 from core.web import create_app
+from domains.stock.routes import register
 
 
 @pytest.fixture
@@ -14,7 +15,7 @@ def client(tmp_path, monkeypatch):
     env = tmp_path / ".env"
     env.write_text('APP_PIN="2468"\nAPP_PORT=8123\n', encoding="utf-8")
     settings = load_settings(env_path=env, data_dir=tmp_path / "app")
-    return TestClient(create_app(settings))
+    return TestClient(create_app(settings, extensions=[lambda app: register(app, provider=object(), cache_dir=tmp_path / 'cache', journal_dir=tmp_path / 'journal', orders_dir=tmp_path / 'orders')]))
 
 
 def test_settings_from_env_file(tmp_path, monkeypatch):
@@ -44,6 +45,7 @@ def test_store_roundtrip_and_name_check(tmp_path):
 def test_api_requires_login(client):
     assert client.get("/api/health").status_code == 200
     assert client.get("/api/settings").status_code == 401
+    assert client.get("/api/watchlist").status_code == 401
 
 
 def test_login_flow(client):
@@ -52,7 +54,7 @@ def test_login_flow(client):
     assert client.post("/api/login", json={"pin": "2468"}).status_code == 200
     assert client.get("/api/session").json() == {"logged_in": True}
     s = client.get("/api/settings").json()
-    assert s == {"refresh_minutes": 3, "mock_capital_krw": 10_000_000}
+    assert s["refresh_minutes"] == 3 and s["mock_capital_krw"] == 10_000_000 and s["fee_pct_kr"] == 0.0
     assert "2468" not in client.get("/api/settings").text
     client.post("/api/logout")
     assert client.get("/api/settings").status_code == 401

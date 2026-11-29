@@ -49,3 +49,8 @@ def load_settings(env_path: Path | None = None, data_dir: Path | None = None) ->
         port=int(get("APP_PORT", "8000") or 8000),
         data_dir=data_dir or ROOT / "data" / "app",
     )
+
+
+def get_secret(key: str, env_path: Path | None = None) -> str:
+    """.env(또는 실제 환경변수)에서 비밀 값을 읽는다. 값은 절대 출력·기록하지 않는다."""
+    return os.environ.get(key) or _load_env_file(env_path or ROOT / ".env").get(key, "")

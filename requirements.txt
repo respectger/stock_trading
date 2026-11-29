@@ -1,3 +1,11 @@
 # 앱 실행에 필요한 패키지 (0단계)
 fastapi>=0.110,<1.0
 uvicorn>=0.29,<1.0
+# 토스 조회 전용 클라이언트 (v2 준비)
+requests>=2.31
+# 휴대폰 알림(웹 푸시) 암호화
+cryptography>=42
+# 가격 데이터 (1단계)
+pandas>=2.0
+finance-datareader>=0.9.90
+yfinance>=0.2.50

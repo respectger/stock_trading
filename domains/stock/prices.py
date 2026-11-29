@@ -1,0 +1,190 @@
+"""가격 가져오기 + 캐시.
+
+출처
+- 국내: FinanceDataReader (일봉, 원천은 네이버 금융 차트). 장중에는 오늘 봉이 계속 바뀐다.
+- 미국: yfinance (일봉, 원천은 Yahoo Finance). 장중에는 오늘 봉이 계속 바뀐다.
+둘 다 무료 공개 경로라 실시간이 아니며 지연·일시 오류가 있을 수 있다.
+가져온 값만 쓰고, 값이 없으면 추정하지 않고 오류로 표시한다.
+"""
+from __future__ import annotations
+
+import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from typing import Callable, Protocol
+
+from core.store import Store
+from domains.stock.market import KST
+
+MIN_FORCE_SECONDS = 60
+HISTORY_DAYS = 270  # 약 9개월: 2단계 신호(이동평균 60일, RSI, 거래량 평균)에 충분한 길이
+SOURCES = {"KR": "FinanceDataReader (네이버 금융)", "US": "yfinance (Yahoo Finance)",
+           "FX": "yfinance (Yahoo Finance, USD/KRW)"}
+FX_KEY = ("USDKRW", "FX")  # 모의 주문 원화 환산용 환율
+
+Bar = dict  # {"date": "YYYY-MM-DD", "open", "high", "low", "close", "volume"}
+
+
+class Provider(Protocol):
+    def bars(self, ticker: str, market: str) -> list[Bar]: ...
+    def name(self, ticker: str, market: str) -> str | None: ...
+
+
+def _clean(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(f) or math.isinf(f) else f
+
+
+def _frame_to_bars(df) -> list[Bar]:
+    bars: list[Bar] = []
+    if df is None or len(df) == 0:
+        return bars
+    for idx, row in df.iterrows():
+        close = _clean(row.get("Close"))
+        if close is None or close <= 0:
+            continue  # 값이 비어 있는 봉은 버린다 (추정해서 채우지 않음)
+        d = idx.date() if hasattr(idx, "date") else date.fromisoformat(str(idx)[:10])
+        bars.append({
+            "date": d.isoformat(),
+            "open": _clean(row.get("Open")),
+            "high": _clean(row.get("High")),
+            "low": _clean(row.get("Low")),
+            "close": close,
+            "volume": _clean(row.get("Volume")),
+        })
+    return bars
+
+
+class PublicProvider:
+    """실제 인터넷에서 가져오는 기본 제공자. 라이브러리는 쓸 때만 불러온다."""
+
+    def __init__(self, cache: Store):
+        self.cache = cache
+        self._listing_lock = threading.Lock()
+
+    def bars(self, ticker: str, market: str) -> list[Bar]:
+        start = (datetime.now(KST).date() - timedelta(days=HISTORY_DAYS)).isoformat()
+        if market == "KR":
+            import FinanceDataReader as fdr
+            df = fdr.DataReader(ticker, start)
+        elif market == "FX":
+            import yfinance as yf
+            df = yf.Ticker("KRW=X").history(start=start, interval="1d", auto_adjust=False)
+        else:
+            import yfinance as yf
+            df = yf.Ticker(ticker).history(start=start, interval="1d", auto_adjust=False)
+        return _frame_to_bars(df)
+
+    def name(self, ticker: str, market: str) -> str | None:
+        if market == "KR":
+            return self._kr_names().get(ticker)
+        import yfinance as yf
+        info = yf.Ticker(ticker).get_info() or {}
+        return info.get("shortName") or info.get("longName")
+
+    def _kr_names(self) -> dict[str, str]:
+        # 국내 종목명 목록은 하루 한 번만 받아 캐시한다.
+        with self._listing_lock:
+            today = datetime.now(KST).date().isoformat()
+            cached = self.cache.read("krx_names", None)
+            if cached and cached.get("date") == today:
+                return cached["names"]
+            import FinanceDataReader as fdr
+            df = fdr.StockListing("KRX")
+            names = {str(r["Code"]): str(r["Name"]) for _, r in df.iterrows()}
+            self.cache.write("krx_names", {"date": today, "names": names})
+            return names
+
+
+def quote_from_bars(bars: list[Bar]) -> dict | None:
+    """마지막 봉과 그 전 봉으로 현재가·등락을 계산한다."""
+    if not bars:
+        return None
+    last = bars[-1]
+    prev = bars[-2]["close"] if len(bars) >= 2 else None
+    change = last["close"] - prev if prev else None
+    pct = (change / prev * 100) if prev else None
+    return {
+        "price": last["close"],
+        "prev_close": prev,
+        "change": change,
+        "change_pct": pct,
+        "bar_date": last["date"],
+        "volume": last["volume"],
+    }
+
+
+class PriceService:
+    """캐시를 거쳐 가격을 준다. 캐시가 유효하면 인터넷에 다시 묻지 않는다."""
+
+    def __init__(self, provider: Provider, cache: Store, ttl_seconds: Callable[[], float],
+                 clock: Callable[[], float] = time.time):
+        self.provider = provider
+        self.cache = cache
+        self.ttl_seconds = ttl_seconds
+        self.clock = clock
+        self._locks: dict[str, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    @staticmethod
+    def _key(ticker: str, market: str) -> str:
+        return f"price_{market}_{ticker}"
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(key, threading.Lock())
+
+    def get(self, ticker: str, market: str, force: bool = False) -> dict:
+        key = self._key(ticker, market)
+        with self._lock_for(key):
+            cached = self.cache.read(key, None)
+            age = self.clock() - cached["fetched_ts"] if cached else None
+            fresh = age is not None and age < self.ttl_seconds()
+            # 수동 새로고침도 같은 종목은 1분에 한 번까지만 실제로 요청한다.
+            if fresh and (not force or age < MIN_FORCE_SECONDS):
+                return self._result(cached, stale=False, error=None)
+            try:
+                bars = self.provider.bars(ticker, market)
+                if not bars:
+                    raise ValueError("받은 가격 데이터가 비어 있어요 (종목코드 확인).")
+            except Exception as exc:  # 인터넷·출처 오류: 이전 값이 있으면 '오래된 값'으로 표시
+                msg = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+                if cached:
+                    return self._result(cached, stale=True, error=msg)
+                return {"ok": False, "error": msg, "source": SOURCES[market]}
+            now = self.clock()
+            entry = {
+                "bars": bars,
+                "fetched_ts": now,
+                "fetched_at": datetime.fromtimestamp(now, KST).isoformat(timespec="seconds"),
+                "source": SOURCES[market],
+            }
+            self.cache.write(key, entry)
+            return self._result(entry, stale=False, error=None)
+
+    @staticmethod
+    def _result(entry: dict, stale: bool, error: str | None) -> dict:
+        return {
+            "ok": True,
+            "quote": quote_from_bars(entry["bars"]),
+            "source": entry["source"],
+            "fetched_at": entry["fetched_at"],
+            "stale": stale,
+            "error": error,
+        }
+
+    def bars(self, ticker: str, market: str) -> list[Bar]:
+        self.get(ticker, market)
+        cached = self.cache.read(self._key(ticker, market), None)
+        return cached["bars"] if cached else []
+
+    def get_many(self, items: list[tuple[str, str]], force: bool = False) -> dict[tuple[str, str], dict]:
+        # 동시에 최대 4개만 요청해서 출처에 부담을 주지 않는다.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {it: pool.submit(self.get, it[0], it[1], force) for it in items}
+            return {it: f.result() for it, f in futures.items()}

@@ -1,0 +1,524 @@
+"""주식 도메인 API: 관심종목과 가격 (1단계), 조건 신호 (2단계), 모의 주문 기록 (3단계)."""
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+
+from core.config import ROOT
+from core.store import Store
+from domains.stock import market as mk
+from domains.stock import conditions as cond
+from core import backup
+from domains.stock import export, mock
+from domains.stock import risk
+from domains.stock.order_service import OrderBlocked, OrderService
+from domains.stock.prices import FX_KEY, PriceService, PublicProvider
+from domains.stock.signals import SignalService
+from core.notify import PushService
+
+MAX_WATCHLIST = 30
+REFRESH_CHOICES = (1, 2, 3, 5, 10)
+
+
+class AddBody(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(default="AUTO", max_length=4)
+    name: str = Field(default="", max_length=40)
+
+
+class RuleBody(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(max_length=4)
+    type: str = Field(max_length=20)
+    value: float | None = None
+    n: int | None = None
+    note: str = Field(default="", max_length=60)
+
+
+class RulePatch(BaseModel):
+    enabled: bool
+
+
+class OrderBody(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(max_length=4)
+    side: str = Field(max_length=4)
+    qty: int
+    price: float | None = None   # 비우면 마지막 가격
+    memo: str = Field(default="", max_length=100)
+    stop: float | None = None    # 손절가 (선택, 매수 시 리스크 점검용)
+    target: float | None = None  # 목표가 (선택)
+
+
+class PinBody(BaseModel):
+    pin: str = Field(default="", max_length=32)
+
+
+class KillBody(BaseModel):
+    on: bool
+    pin: str = Field(default="", max_length=32)
+
+
+class OrderSettingsBody(BaseModel):
+    whitelist: list[str] = Field(default_factory=list, max_length=50)
+    max_orders_per_day: int = 3
+
+
+class SizeBody(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(max_length=4)
+    entry: float | None = None   # 비우면 마지막 가격
+    stop: float
+    target: float
+
+
+class MockSettingsBody(BaseModel):
+    mock_capital_krw: float = Field(gt=0, le=100_000_000_000)
+    fee_pct_kr: float = Field(ge=0, le=5)
+    tax_pct_kr_sell: float = Field(ge=0, le=5)
+    fee_pct_us: float = Field(ge=0, le=5)
+
+
+class PushSubBody(BaseModel):
+    subscription: dict
+    label: str = Field("", max_length=40)
+
+
+class PushEndpointBody(BaseModel):
+    endpoint: str = Field(..., max_length=1000)
+
+
+def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, background=False,
+             orders_dir=None, push_session=None) -> None:
+    """background=True 면 앱이 켜져 있는 동안 새로고침 주기마다 조건을 확인한다 (run.py 에서 켬)."""
+    store: Store = app.state.store
+    cache = Store(cache_dir or ROOT / "data" / "cache" / "prices")
+
+    def refresh_minutes() -> int:
+        saved = store.read("app_settings", {}) or {}
+        return int(saved.get("refresh_minutes", 3))
+
+    prices = PriceService(provider or PublicProvider(cache), cache,
+                          ttl_seconds=lambda: refresh_minutes() * 60)
+    app.state.prices = prices
+    journal_root = Path(journal_dir).parent if journal_dir else ROOT / "journal"
+    push = PushService(store, Path(app.state.settings.data_dir) / "vapid_private.pem", push_session)
+    app.state.push = push
+
+    def notify(events: list[dict]) -> None:
+        if not push.subs():
+            return
+        for e in events[:5]:
+            push.send_async(f"{e['name']} 조건 충족", f"{e['rule']} · {e['detail']} (추천 아님)", "/#signals")
+        if len(events) > 5:
+            push.send_async("조건 충족 기록", f"그 밖에 {len(events) - 5}건이 더 있어요.", "/#signals")
+
+    signals = SignalService(store, Store(journal_dir or ROOT / "journal" / "signals"), prices,
+                            on_events=notify)
+    app.state.signals = signals
+    book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"))
+    app.state.book = book
+    orders_svc = OrderService(store, Store(orders_dir or ROOT / "journal" / "orders"), book,
+                              verify_pin=lambda pin: app.state.auth.check_pin(pin))
+    app.state.order_service = orders_svc
+    router = APIRouter(prefix="/api")
+
+    def load() -> list[dict]:
+        return store.read("watchlist", []) or []
+
+    def names() -> dict[tuple[str, str], str]:
+        return {(it["ticker"], it["market"]): it["name"] for it in load()}
+
+    def find(items, ticker, market):
+        return next((i for i, it in enumerate(items)
+                     if it["ticker"] == ticker and it["market"] == market), None)
+
+    def view(it: dict, res: dict) -> dict:
+        return {**it, "currency": mk.MARKETS[it["market"]]["currency"], **res}
+
+    @router.get("/watchlist")
+    def watchlist(force: bool = False):
+        items = load()
+        results = prices.get_many([(it["ticker"], it["market"]) for it in items], force=force)
+        met: dict[tuple[str, str], int] = {}
+        for r in signals.evaluate_all(names()):
+            if r["status"] == "met":
+                met[(r["ticker"], r["market"])] = met.get((r["ticker"], r["market"]), 0) + 1
+        return {
+            "items": [{**view(it, results[(it["ticker"], it["market"])]),
+                       "signals_met": met.get((it["ticker"], it["market"]), 0)} for it in items],
+            "sessions": {m: mk.session_status(m) for m in mk.MARKETS},
+            "refresh_minutes": refresh_minutes(),
+        }
+
+    @router.post("/watchlist")
+    def add(body: AddBody):
+        try:
+            ticker, market = mk.normalize(body.ticker, body.market)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        items = load()
+        if find(items, ticker, market) is not None:
+            raise HTTPException(409, "이미 관심종목에 있어요.")
+        if len(items) >= MAX_WATCHLIST:
+            raise HTTPException(400, f"관심종목은 최대 {MAX_WATCHLIST}개까지예요.")
+        res = prices.get(ticker, market)
+        if not res["ok"]:
+            raise HTTPException(400, f"가격을 가져오지 못했어요: {res['error']}")
+        name = body.name.strip()
+        if not name:
+            try:
+                name = prices.provider.name(ticker, market) or ticker
+            except Exception:
+                name = ticker  # 이름을 못 찾아도 추가는 된다
+        item = {"ticker": ticker, "market": market, "name": name,
+                "added_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+        items.append(item)
+        store.write("watchlist", items)
+        return view(item, res)
+
+    @router.delete("/watchlist/{market}/{ticker}")
+    def remove(market: str, ticker: str):
+        items = load()
+        idx = find(items, ticker.upper(), market.upper())
+        if idx is None:
+            raise HTTPException(404, "관심종목에 없어요.")
+        removed = items.pop(idx)
+        store.write("watchlist", items)
+        # 관심종목에서 빼면 그 종목의 조건도 함께 지운다 (이미 남은 신호 기록은 유지)
+        n = signals.delete_for_stock(removed["ticker"], removed["market"])
+        return {"ok": True, "rules_removed": n}
+
+    @router.get("/stocks/{market}/{ticker}")
+    def detail(market: str, ticker: str):
+        items = load()
+        idx = find(items, ticker.upper(), market.upper())
+        if idx is None:
+            raise HTTPException(404, "관심종목에 없어요.")
+        it = items[idx]
+        res = prices.get(it["ticker"], it["market"])
+        bars = prices.bars(it["ticker"], it["market"]) if res["ok"] else []
+        rules = [r for r in signals.evaluate_all(names())
+                 if r["ticker"] == it["ticker"] and r["market"] == it["market"]]
+        return {**view(it, res), "bars": bars[-120:], "session": mk.session_status(it["market"]),
+                "rules": rules}
+
+    # ---- 조건 신호 (2단계) ----
+    @router.get("/signals")
+    def signal_overview():
+        return {
+            "rules": signals.evaluate_all(names()),
+            "events": signals.events(),
+            "types": {k: {"label": v["label"], "value": v["value"], "n": v["n"]} for k, v in cond.TYPES.items()},
+            "stocks": [{"ticker": it["ticker"], "market": it["market"], "name": it["name"]} for it in load()],
+        }
+
+    @router.post("/signals/rules")
+    def add_rule(body: RuleBody):
+        ticker, market = body.ticker.upper(), body.market.upper()
+        if find(load(), ticker, market) is None:
+            raise HTTPException(400, "관심종목에 있는 종목에만 조건을 걸 수 있어요.")
+        try:
+            rule = signals.add_rule(ticker, market, body.type, body.value, body.n, body.note)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return rule
+
+    @router.patch("/signals/rules/{rule_id}")
+    def patch_rule(rule_id: str, body: RulePatch):
+        try:
+            return signals.update_rule(rule_id, body.enabled)
+        except KeyError:
+            raise HTTPException(404, "조건을 찾을 수 없어요.")
+
+    @router.delete("/signals/rules/{rule_id}")
+    def delete_rule(rule_id: str):
+        try:
+            signals.delete_rule(rule_id)
+        except KeyError:
+            raise HTTPException(404, "조건을 찾을 수 없어요.")
+        return {"ok": True}
+
+    @router.put("/settings/refresh")
+    def set_refresh(minutes: int):
+        if minutes not in REFRESH_CHOICES:
+            raise HTTPException(400, f"새로고침 주기는 {REFRESH_CHOICES} 분 중에서 고르세요.")
+        saved = store.read("app_settings", {}) or {}
+        saved["refresh_minutes"] = minutes
+        store.write("app_settings", saved)
+        return {"refresh_minutes": minutes}
+
+    # ---- 모의 주문 (3단계) ----
+    def fx_now() -> dict:
+        res = prices.get(*FX_KEY)
+        if not res["ok"]:
+            return {"rate": None, "source": res.get("source"), "at": None, "error": res.get("error")}
+        return {"rate": res["quote"]["price"], "source": res["source"], "at": res["fetched_at"],
+                "bar_date": res["quote"]["bar_date"], "stale": res["stale"], "error": res["error"]}
+
+    def marks_for(keys) -> dict:
+        res = prices.get_many(sorted(keys)) if keys else {}
+        return {k: (v["quote"]["price"] if v["ok"] else None) for k, v in res.items()}
+
+    def make_order(body: OrderBody) -> tuple[dict, dict]:
+        ticker, market = body.ticker.upper(), body.market.upper()
+        items = load()
+        idx = find(items, ticker, market)
+        if idx is None:
+            raise HTTPException(400, "관심종목에 있는 종목만 모의 주문할 수 있어요.")
+        q = prices.get(ticker, market)
+        price = body.price
+        if price is None:
+            if not q["ok"]:
+                raise HTTPException(400, f"현재가를 못 가져왔어요. 가격을 직접 입력하세요. ({q['error']})")
+            price = q["quote"]["price"]
+        fx = {"rate": 1.0, "source": None, "at": None} if market == "KR" else fx_now()
+        try:
+            order = book.build(ticker, market, items[idx]["name"], body.side, body.qty, price, fx["rate"],
+                               fx_source=fx.get("source"), fx_at=fx.get("at"),
+                               price_source=q.get("source") if body.price is None else "직접 입력",
+                               price_at=q.get("fetched_at") if body.price is None else None, memo=body.memo)
+        except mock.OrderError as exc:
+            raise HTTPException(400, str(exc))
+        order["stop"], order["target"] = body.stop, body.target
+        return order, fx
+
+    def risk_check(ticker: str, market: str, entry: float, stop: float, target: float,
+                   extra_orders: list | None = None) -> dict:
+        """현재 모의 계좌 기준으로 수량을 계산하고 한도를 점검한다."""
+        st = book.settings()
+        led = mock.ledger(book.orders() + (extra_orders or []), st["mock_capital_krw"])
+        keys = set(led["positions"])
+        need_fx = market == "US" or any(m == "US" for _, m in keys)
+        fx_rate = fx_now()["rate"] if need_fx else 1.0
+        if need_fx and not fx_rate:
+            raise HTTPException(400, "환율을 가져오지 못해 원화 기준 계산을 할 수 없어요.")
+        snap = mock.snapshot(led, marks_for(keys), fx_rate)
+        if snap["equity_krw"] is None:
+            raise HTTPException(400, f"현재가를 못 가져온 보유 종목이 있어 계산할 수 없어요: {', '.join(snap['unpriced'])}")
+        row = next((r for r in snap["rows"] if (r["ticker"], r["market"]) == (ticker, market)), None)
+        today = datetime.now(mk.KST).date().isoformat()
+        acc = risk.Account(
+            equity_krw=snap["equity_krw"], cash_krw=snap["cash_krw"],
+            position_krw=row["mv_krw"] if row else 0.0, holdings=len(snap["rows"]), holds_this=row is not None,
+            realized_today_krw=sum(v for at, v in led["realized_events"] if at[:10] == today),
+            realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]))
+        if market == "KR":
+            buy_c, sell_c = st["fee_pct_kr"], st["fee_pct_kr"] + st["tax_pct_kr_sell"]
+        else:
+            buy_c = sell_c = st["fee_pct_us"]
+        try:
+            res = risk.size(acc, entry, stop, target, fx=fx_rate if market == "US" else 1.0,
+                            buy_cost_pct=buy_c, sell_cost_pct=sell_c)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        return {**res, "entry": entry, "stop": stop, "target": target, "equity_krw": snap["equity_krw"],
+                "currency": mk.MARKETS[market]["currency"], "fx": fx_rate if market == "US" else None,
+                "limits": risk.LIMITS}
+
+    def portfolio() -> dict:
+        s = book.settings()
+        try:
+            led = mock.ledger(book.orders(), s["mock_capital_krw"])
+        except mock.OrderError as exc:
+            # 시작 자금을 줄여서 과거 기록과 안 맞는 경우 등
+            return {"error": f"모의 계좌 계산 오류: {exc} 설정의 시작 자금을 확인하세요."}
+        fx = fx_now() if any(m == "US" for _, m in led["positions"]) else None
+        snap = mock.snapshot(led, marks_for(set(led["positions"])), fx["rate"] if fx else 1.0)
+        return {**snap, "fx": fx, "settings": s}
+
+    @router.get("/orders")
+    def orders_view():
+        return {"portfolio": portfolio(),
+                "orders": list(reversed(book.orders()))[:200],
+                "stocks": [{"ticker": it["ticker"], "market": it["market"], "name": it["name"]} for it in load()],
+                "limits": {"position_pct": mock.LIMIT_POSITION_PCT, "holdings": mock.LIMIT_HOLDINGS,
+                           "cash_min_pct": mock.LIMIT_CASH_MIN_PCT}}
+
+    @router.post("/orders/preview")
+    def preview(body: OrderBody):
+        """기록 전에 금액·비용·리스크 경고를 보여준다. 아무것도 저장하지 않는다."""
+        order, _ = make_order(body)
+        try:
+            after = mock.ledger(book.orders() + [order], book.settings()["mock_capital_krw"])
+        except mock.OrderError as exc:
+            raise HTTPException(400, str(exc))
+        keys = set(after["positions"])
+        marks = {**marks_for(keys), (order["ticker"], order["market"]): order["price"]}
+        if order["market"] == "US":
+            fx_rate = order["fx"]
+        else:
+            fx_rate = fx_now()["rate"] if any(m == "US" for _, m in keys) else 1.0
+        sign = 1 if order["side"] == "buy" else -1
+        warns = book.warnings(order, marks, fx_rate)
+        risk_res = None
+        if order["side"] == "buy" and body.stop and body.target:
+            risk_res = risk_check(order["ticker"], order["market"], order["price"], body.stop, body.target)
+            warns = risk.check_qty(risk_res, order["qty"]) + warns
+        elif order["side"] == "buy":
+            warns = ["손절가·목표가를 넣지 않아 1회 손실 한도와 R:R을 점검하지 못했어요."] + warns
+        return {"order": order, "warnings": warns, "risk": risk_res,
+                "total_krw": order["qty"] * order["price"] * order["fx"] + sign * order["cost_local"] * order["fx"]}
+
+    @router.post("/risk/size")
+    def risk_size(body: SizeBody):
+        ticker, market = body.ticker.upper(), body.market.upper()
+        if find(load(), ticker, market) is None:
+            raise HTTPException(400, "관심종목에 있는 종목만 계산할 수 있어요.")
+        entry = body.entry
+        q = prices.get(ticker, market)
+        if entry is None:
+            if not q["ok"]:
+                raise HTTPException(400, f"현재가를 못 가져왔어요. 진입가를 직접 입력하세요. ({q['error']})")
+            entry = q["quote"]["price"]
+        res = risk_check(ticker, market, entry, body.stop, body.target)
+        res["price_source"] = q.get("source") if body.entry is None else "직접 입력"
+        res["price_at"] = q.get("fetched_at") if body.entry is None else None
+        return res
+
+    # ---- 승인 주문 (모의 모드) ----
+    @router.get("/order-requests")
+    def list_requests():
+        return {"requests": orders_svc.requests(), "settings": orders_svc.settings()}
+
+    @router.post("/order-requests")
+    def create_request(body: OrderBody):
+        order, _ = make_order(body)
+        risk_res = None
+        if order["side"] == "buy" and body.stop and body.target:
+            risk_res = risk_check(order["ticker"], order["market"], order["price"], body.stop, body.target)
+        try:
+            mock.ledger(book.orders() + [order], book.settings()["mock_capital_krw"])
+            return orders_svc.create(order, risk_res)
+        except (OrderBlocked, mock.OrderError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/order-requests/{req_id}/approve")
+    def approve_request(req_id: str, body: PinBody):
+        if app.state.auth.locked_seconds():
+            raise HTTPException(429, "PIN을 너무 많이 틀렸어요. 잠시 후 다시 시도하세요.")
+        try:
+            return orders_svc.approve(req_id, body.pin, recheck=lambda o: risk_check(
+                o["ticker"], o["market"], o["price"], o["stop"], o["target"]))
+        except KeyError:
+            raise HTTPException(404, "요청을 찾을 수 없어요.")
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/order-requests/{req_id}/reject")
+    def reject_request(req_id: str):
+        try:
+            return orders_svc.reject(req_id)
+        except KeyError:
+            raise HTTPException(404, "요청을 찾을 수 없어요.")
+
+    @router.post("/kill-switch")
+    def kill_switch(body: KillBody):
+        try:
+            return orders_svc.set_kill_switch(body.on, body.pin)
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.put("/order-settings")
+    def order_settings(body: OrderSettingsBody):
+        try:
+            return orders_svc.update_settings(body.whitelist, body.max_orders_per_day)
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    # ---- 내보내기·백업 ----
+    def download(data: bytes, filename: str, media: str) -> Response:
+        return Response(data, media_type=media, headers={
+            "Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
+
+    @router.get("/export/{kind}.csv")
+    def export_csv(kind: str):
+        stamp = datetime.now(mk.KST).strftime("%Y%m%d_%H%M")
+        if kind == "signals":
+            data = export.to_csv(list(reversed(store.read("signal_events", []) or [])), export.SIGNAL_COLS)
+        elif kind == "orders":
+            data = export.to_csv(list(reversed(book.orders())), export.ORDER_COLS)
+        elif kind == "requests":
+            data = export.to_csv(export.flatten_requests(orders_svc.requests(limit=10_000)), export.REQUEST_COLS)
+        else:
+            raise HTTPException(404, "내보낼 수 없는 종류예요.")
+        return download(data, f"{kind}_{stamp}.csv", "text/csv; charset=utf-8")
+
+    @router.get("/backup.zip")
+    def backup_zip():
+        data, _ = backup.make_zip(app.state.settings.data_dir, journal_root, ROOT)
+        stamp = datetime.now(mk.KST).strftime("%Y%m%d_%H%M")
+        return download(data, f"stock_backup_{stamp}.zip", "application/zip")
+
+    @router.post("/orders")
+    def record(body: OrderBody):
+        order, _ = make_order(body)
+        try:
+            return book.add(order)
+        except mock.OrderError as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/orders/{order_id}/void")
+    def void(order_id: str):
+        try:
+            return book.void(order_id)
+        except KeyError:
+            raise HTTPException(404, "기록을 찾을 수 없어요.")
+        except mock.OrderError as exc:
+            raise HTTPException(400, f"이 기록을 취소하면 계산이 맞지 않아요: {exc}")
+
+    @router.put("/settings/mock")
+    def set_mock(body: MockSettingsBody):
+        saved = store.read("app_settings", {}) or {}
+        prev = dict(saved)
+        saved.update(body.model_dump())
+        store.write("app_settings", saved)
+        try:
+            mock.ledger(book.orders(), body.mock_capital_krw)
+        except mock.OrderError as exc:
+            store.write("app_settings", prev)
+            raise HTTPException(400, f"이 시작 자금으로는 기존 기록이 맞지 않아요: {exc}")
+        return book.settings()
+
+    # ---- 휴대폰 알림 (웹 푸시) ----
+    @router.get("/push/key")
+    def push_key():
+        return {"public_key": push.public_key, "count": len(push.subs())}
+
+    @router.post("/push/subscribe")
+    def push_subscribe(body: PushSubBody):
+        try:
+            return {"count": push.subscribe(body.subscription, body.label)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/push/unsubscribe")
+    def push_unsubscribe(body: PushEndpointBody):
+        push.unsubscribe(body.endpoint)
+        return {"count": len(push.subs())}
+
+    @router.post("/push/test")
+    def push_test():
+        if not push.subs():
+            raise HTTPException(400, "알림을 켠 기기가 없어요. 먼저 '알림 켜기'를 눌러 주세요.")
+        return push.send_all("테스트 알림", "알림이 잘 와요. 조건이 충족되면 이렇게 알려 드려요.", "/#signals")
+
+    app.include_router(router)
+
+    if background:
+        def loop():
+            # 화면을 안 보고 있어도 앱(검은 창)이 켜져 있으면 조건을 확인해 기록한다.
+            while True:
+                time.sleep(refresh_minutes() * 60)
+                try:
+                    signals.evaluate_all(names())
+                except Exception as exc:  # 한 번 실패해도 다음 주기에 다시 시도
+                    print(f"[신호 확인 실패] {type(exc).__name__}: {str(exc)[:120]}")
+
+        threading.Thread(target=loop, name="signal-checker", daemon=True).start()

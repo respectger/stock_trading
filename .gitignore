@@ -17,6 +17,7 @@ data/app/*
 # 신호/복기 로그, 리포트 (필요 시 별도 백업)
 journal/signals/*
 journal/reviews/*
+journal/orders/*
 reports/*
 !journal/signals/.gitkeep
 !journal/reviews/.gitkeep
