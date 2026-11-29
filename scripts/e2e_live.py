@@ -302,6 +302,15 @@ def run(s: requests.Session, pin: str) -> None:
           (f"등록됨, 확인 구간 {ar.json()['backtest']['out_sample_return_pct']:+.1f}%" if ar.ok else gate_msg[:100]))
     check("자동 모드 켜기는 PIN 필요", s.put(f"{BASE}/api/auto/enabled", json={"on": True, "pin": "0"}).status_code == 400)
     check("꺼진 상태에서 실행 안 함", j(s.post(f"{BASE}/api/auto/run")).get("ran") is False)
+    # ---- 섹터·상대강도 (실제 KRX 업종 / S&P 500 GICS) ----
+    for m_, t_ in (("KR", "005930"), ("US", "AAPL")):
+        dd = j(s.get(f"{BASE}/api/stocks/{m_}/{t_}"))
+        sec, st_ = dd.get("sector") or {}, dd.get("strength") or {}
+        check(f"섹터 분류 {m_}:{t_}", bool(sec.get("sector")), f"{sec.get('sector')} ({sec.get('source')})")
+        check(f"지수 대비 상대강도 {m_}:{t_}", st_.get("rs60") is not None,
+              f"60일 {st_.get('ret60', 0):+.1f}% vs {st_.get('index')} {st_.get('idx60', 0):+.1f}%")
+    rs_ = j(s.post(f"{BASE}/api/risk/size", json={"ticker": "005930", "market": "KR", "stop": 150000, "target": 230000}))
+    check("리스크 점검 섹터 30% 실제 계산", any(c_["name"] == "섹터 비중" for c_ in rs_.get("checks", [])), rs_.get("sector", ""))
     # ---- 시장 스크리닝 (실제 종목 목록 + 일봉) ----
     for m in ("KR", "US"):
         sr = s.post(f"{BASE}/api/screen", json={"market": m, "scan_n": 10}, timeout=300)

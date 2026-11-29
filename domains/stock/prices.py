@@ -147,6 +147,44 @@ class PublicProvider:
             self.cache.write(key, out)
             return out
 
+    def sectors(self, market: str) -> dict:
+        """종목별 섹터 표 (하루 한 번 캐시). 국내 KRX 업종, 미국 S&P 500 GICS."""
+        with self._listing_lock:
+            today = datetime.now(KST).date().isoformat()
+            key = f"sectors_{market}"
+            cached = self.cache.read(key, None)
+            if cached and cached.get("date") == today:
+                return cached["table"]
+            import FinanceDataReader as fdr
+            try:
+                if market == "KR":
+                    df = fdr.StockListing("KRX-DESC")
+                    table = {str(r["Code"]): {"sector": str(r.get("Sector") or "").strip() or None,
+                                              "industry": str(r.get("Industry") or "").strip() or None}
+                             for _, r in df.iterrows()}
+                else:
+                    df = fdr.StockListing("S&P500")
+                    fix = {"BRKB": "BRK-B", "BFB": "BF-B"}
+                    table = {fix.get(str(r["Symbol"]), str(r["Symbol"]).replace(".", "-")):
+                             {"sector": str(r.get("Sector") or "").strip() or None,
+                              "industry": str(r.get("Industry") or "").strip() or None}
+                             for _, r in df.iterrows()}
+            except Exception:
+                if cached:
+                    return cached["table"]
+                raise
+            self.cache.write(key, {"date": today, "table": table})
+            return table
+
+    @staticmethod
+    def sector_one(ticker: str, market: str) -> dict | None:
+        """S&P 500 밖 미국 종목: yfinance 종목 정보의 섹터."""
+        if market != "US":
+            return None
+        import yfinance as yf
+        info = yf.Ticker(ticker).get_info() or {}
+        return {"sector": info.get("sector"), "industry": info.get("industry")} if info.get("sector") else None
+
     @staticmethod
     def _kr_universe() -> dict:
         import FinanceDataReader as fdr

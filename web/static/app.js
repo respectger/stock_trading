@@ -1111,6 +1111,7 @@ function cardBox(c, cur, title = "") {
     <div class="row small"><span>손절 · 목표</span><span>${fmtPrice(c.stop, cur)} (-${c.stop_pct.toFixed(1)}%) · ${fmtPrice(c.target, cur)} (+${c.target_pct.toFixed(1)}%)</span></div>
     <div class="row small"><span>R:R (비용 반영)</span><span class="${c.rr >= c.min_rr ? "" : "error"}">${c.rr.toFixed(2)} (최소 ${c.min_rr})</span></div>
     <div class="row small"><span>제안 수량</span><span>${c.size ? (c.size.ok ? `${c.size.qty.toLocaleString("ko-KR")}주 (모의 계좌 기준)` : "0주") : "-"}</span></div>
+    ${c.size && c.size.sector ? `<div class="row small"><span>섹터 30%</span><span>${esc(c.size.sector)}</span></div>` : ""}
     <div class="row small"><span>확신도</span><span>${esc(c.confidence)}</span></div>
     <p class="muted small">목표 기준: ${esc(c.target_basis)} · ATR(14) ${fmtPrice(c.atr, cur)} (${c.atr_pct.toFixed(1)}%) · 최대 ${c.max_days}거래일
       ${ind.ma20 != null ? ` · 20일선 ${fmtPrice(ind.ma20, cur)}` : ""}${ind.ma60 != null ? ` · 60일선 ${fmtPrice(ind.ma60, cur)}` : ""}${ind.rsi != null ? ` · RSI ${ind.rsi.toFixed(0)}` : ""}</p>
@@ -1230,7 +1231,7 @@ function renderScreen(d) {
   const cards = d.candidates.map((c) => {
     const r = c.risk || {};
     const add = esc(JSON.stringify({ ticker: c.ticker, market: c.market, name: c.name }));
-    return `<div class="rule"><div class="rule-top"><div><b>${esc(c.name)}</b> <span class="muted small">${esc(c.market)}:${esc(c.ticker)}</span></div>
+    return `<div class="rule"><div class="rule-top"><div><b>${esc(c.name)}</b> <span class="muted small">${esc(c.market)}:${esc(c.ticker)}${c.sector ? ` · ${esc(c.sector)}` : ""}</span></div>
       <span class="pill">${esc(c.style_label)}</span></div>
       <div class="small">${c.why.map(esc).join(" · ")}</div>
       ${c.stop == null ? `<div class="muted small">신호 카드 확인 불가</div>` : `<div class="small">진입 ${fmtPrice(c.entry_low, cur)}~${fmtPrice(c.entry_high, cur)} · 손절 ${fmtPrice(c.stop, cur)} (-${c.stop_pct.toFixed(1)}%) · 목표 ${fmtPrice(c.target, cur)} (+${c.target_pct.toFixed(1)}%, ${esc(c.target_basis)}) · 최대 ${c.max_days}거래일
@@ -1244,6 +1245,9 @@ function renderScreen(d) {
   return `<div class="card"><h2>후보 <span class="muted small">스윙 ${d.counts.swing} · 단기 ${d.counts.short}</span></h2>
     <p class="small">${esc(d.created_at.slice(5, 16).replace("T", " "))} · ${esc(d.session)} · 전체 ${u.total}개 → 필터 후 ${u.after_filter}개 → ${d.scanned}개 훑음</p>
     ${cards || `<p class="muted small">조건에 맞는 후보가 없어요. 오늘은 해당 없음 (기본값은 '매매 안 함').</p>`}
+    ${d.sectors && d.sectors.length ? `<details><summary class="small">주도 섹터 (훑은 종목의 60일 상대강도 평균)</summary>
+      ${d.sectors.map((x) => `<div class="row small"><span>${esc(x.sector)} <span class="muted">${x.count}개</span></span><span class="${dirClass(x.avg_rs_pct)}">${x.avg_rs_pct > 0 ? "+" : ""}${x.avg_rs_pct.toFixed(1)}%p</span></div>`).join("")}
+      <p class="muted small">섹터 출처: ${esc(d.sector_source || "-")}. 훑은 종목만으로 계산해 섹터 전체와 다를 수 있어요.</p></details>` : ""}
     <details><summary class="small">제외·출처</summary>
       <p class="muted small">제외: 거래대금 부족 ${ex.low_amount ?? 0} · 주가 하한 ${ex.low_price ?? 0} · 관리종목 ${ex.warning ?? 0} · 스팩 ${ex.spac ?? 0} · 우선주 ${ex.preferred ?? 0} · 값 없음 ${ex.no_data ?? 0}
         · 일봉 부족 ${d.no_data} · 20일 평균 거래대금 부족 ${d.thin}</p>
@@ -1607,6 +1611,16 @@ async function renderStock(market, ticker) {
         <div class="muted small">${sourceLine(d)}</div>
       </div>
       <div class="card">${chartSvg(d.bars, d.currency, d.ma20, d.ma60)}</div>
+      <div class="card"><h2>섹터 · 상대강도</h2>
+        <div class="row small"><span>섹터</span><span>${d.sector ? `<b>${esc(d.sector.sector)}</b>${d.sector.industry && d.sector.industry !== d.sector.sector ? ` · ${esc(d.sector.industry.slice(0, 40))}` : ""}` : "확인 불가"}</span></div>
+        <p class="muted small">출처: ${d.sector ? esc(d.sector.source) : "자동 분류에서 못 찾았어요"}. 섹터 30% 한도 계산에 써요.</p>
+        <form id="sec-form" class="two"><input id="sec-in" maxlength="30" placeholder="섹터 직접 지정 (비우면 자동)" value="${d.sector && d.sector.user ? esc(d.sector.sector) : ""}">
+          <button class="secondary small-btn" type="submit">저장</button></form>
+        <p id="sec-msg" class="muted small"></p>
+        ${d.strength ? ["20", "60"].filter((n) => d.strength[`rs${n}`] != null).map((n) => `<div class="row small"><span>${n}일 수익률 vs ${esc(d.strength.index)}</span>
+          <span>${fmtPct(d.strength[`ret${n}`])} vs ${fmtPct(d.strength[`idx${n}`])} → <b class="${dirClass(d.strength[`rs${n}`])}">${d.strength[`rs${n}`] > 0 ? "+" : ""}${d.strength[`rs${n}`].toFixed(1)}%p</b></span></div>`).join("")
+          + `<p class="muted small">상대강도 = 종목 수익률 - 지수 수익률. ${mdate(d.strength.bar_date)} 봉 기준, 지수 출처 ${esc(d.strength.index_source || "-")}.</p>` : `<p class="muted small">지수 대비 상대강도 확인 불가</p>`}
+      </div>
       <div class="card"><h2>지금 진입한다면 (신호 카드)</h2>
         <p class="muted small">조건 충족과 상관없이, 마지막 봉 기준으로 손절·목표·R:R을 계산해 본 거예요. R:R 1.5 미만이면 '매매 안 함'.</p>
         ${["swing", "short"].map((k) => d.cards && d.cards[k] ? `<details ${k === "swing" ? "open" : ""}><summary class="small">${k === "swing" ? "스윙" : "단기"} · ${esc(d.cards[k].decision)}</summary>
@@ -1623,6 +1637,13 @@ async function renderStock(market, ticker) {
       </div>
       <button id="mock-order">이 종목 모의 주문</button>
       <button class="secondary danger" id="del">관심종목에서 삭제 (이 종목의 조건도 삭제)</button>`;
+    $("#sec-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api(`/api/sectors/${market}/${encodeURIComponent(ticker)}`, { method: "PUT", body: JSON.stringify({ sector: $("#sec-in").value }) });
+        $("#sec-msg").textContent = r.sector ? `저장했어요: ${r.sector.sector} (${r.sector.source})` : "지정을 해제했어요 (자동 분류도 없음).";
+      } catch (err) { $("#sec-msg").textContent = err.message; }
+    });
     $("#mock-order").addEventListener("click", () => {
       sessionStorage.setItem("orderPreset", `${market}/${ticker}`);
       location.hash = "#orders";

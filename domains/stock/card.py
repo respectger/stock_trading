@@ -93,7 +93,6 @@ def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: 
         limits.append("가격을 새로 못 받아 이전 값으로 계산했어요")
     if intraday:
         limits.append("장중이라 오늘 봉이 아직 바뀌는 중이에요 (마감 후 다시 확인)")
-    limits.append("섹터 30% 한도는 섹터 데이터가 없어 확인 불가")
 
     size = None
     if size_fn is not None and not reasons:
@@ -103,6 +102,10 @@ def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: 
             size = {"ok": False, "qty": 0, "blocked": [str(getattr(exc, "detail", exc))[:160]]}
         if size and not size.get("ok"):
             reasons.extend(size.get("blocked") or ["한도 안에서 살 수 있는 수량이 없어요."])
+        if size and "확인 불가" in str(size.get("sector", "")):
+            limits.append("섹터 30% 한도 확인 불가 (섹터 모름)")
+    else:
+        limits.append("섹터 30% 한도는 수량 계산 때 점검")
     return {
         "ok": True, "style": style, "style_label": st["label"], "hold": st["hold"], "bar_date": last["date"],
         "entry": entry, "entry_low": entry - 0.25 * a, "entry_high": entry + 0.25 * a,
@@ -112,7 +115,7 @@ def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: 
         "indicators": {"ma20": ma20, "ma60": ma60, "rsi": r14, "atr": a},
         "falsify": falsify, "confidence": conf, "confidence_why": conf_why, "data_limits": limits,
         "size": ({"qty": size.get("qty"), "ok": size.get("ok"), "binding": size.get("binding"),
-                  "expected_loss_krw": size.get("expected_loss_krw")} if size else None),
+                  "expected_loss_krw": size.get("expected_loss_krw"), "sector": size.get("sector")} if size else None),
         "decision": "매매 안 함" if reasons else "후보", "reasons": reasons,
         "costs": {"buy_pct": buy_cost_pct, "sell_pct": sell_cost_pct},
         "note": "규칙 기반 계산이며 추천이 아님. 과거·현재 데이터 기준이고 미래를 보장하지 않음.",
