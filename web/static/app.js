@@ -1410,6 +1410,21 @@ ${t.status === "open" ? "" : ` · ${esc(t.vs_plan)}`}${t.r_multiple != null ? ` 
 // ---- 브리핑 표시 ----
 function fmtNum(v, cur) { return v == null ? "확인 불가" : cur ? fmtPrice(v, cur) : Number(v).toLocaleString("ko-KR", { maximumFractionDigits: 2 }); }
 function pctOr(v) { return v == null ? `<span class="muted">확인 불가</span>` : `<span class="${dirClass(v)}">${fmtPct(v)}</span>`; }
+const DISC_LV = { block: ["심각", "error"], warn: ["주의", "warn"], info: ["", "muted"] };
+
+function discBox(x) {
+  if (!x || !x.ok) return `<p class="muted small">${esc((x && x.text) || "공시 확인 불가")}</p>`;
+  const a = x.assess || {};
+  const top = (a.block || []).length || (a.warn || []).length
+    ? `<p class="small ${(a.block || []).length ? "error" : "warn"}">${esc(x.text)}</p>` : `<p class="small">${esc(x.text)}</p>`;
+  const ed = x.earnings_date ? `<p class="small">다음 실적 발표 예정 ${esc(x.earnings_date)}${a.days_to_earnings != null ? ` (D-${a.days_to_earnings})` : ""} · 출처 yfinance 일정 (보조)</p>` : "";
+  const rows = (x.items || []).slice(0, 8).map((i) => `<div class="row small"><span>${esc(i.date)}</span>
+    <span>${i.url ? `<a href="${esc(i.url)}" target="_blank" rel="noopener">${esc(i.title)}</a>` : esc(i.title)}
+    <span class="${DISC_LV[i.level][1]}">${esc(i.kind)}${DISC_LV[i.level][0] ? " " + DISC_LV[i.level][0] : ""}</span></span></div>`).join("");
+  return `${top}${ed}${rows || `<p class="muted small">최근 90일 공시 없음</p>`}
+    <p class="muted small">출처 ${esc(x.source || "-")} · ${hhmm(x.fetched_at)} 조회${x.stale ? " (이전 값)" : ""}. 분류는 제목 규칙이라 틀릴 수 있어요. 원문을 확인하세요.</p>`;
+}
+
 function renderBrief(b) {
   const at = (iso) => (iso ? iso.slice(5, 16).replace("T", " ") : "확인 불가");
   const STATUS_T = { met: "충족", not_met: "미충족", no_data: "데이터 부족", off: "꺼짐" };
@@ -1438,6 +1453,10 @@ function renderBrief(b) {
           <div class="small muted">${mdate(s.bar_date)} 봉 · ${esc(s.source || "")} · ${hhmm(s.fetched_at)} 조회${s.stale ? " (이전 값)" : ""}</div>`}
         </div>`).join("") : `<p class="muted small">이 시장 관심종목이 없어요.</p>`}
     </div>
+    ${b.disclosures ? `<div class="card"><h2>공시 (최근 3일)·실적 일정</h2>${b.disclosures.length ? b.disclosures.map((r) => `
+      <div class="row small"><div><b>${esc(r.name)}</b> <span class="muted">${esc(r.date)}</span><div>${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a>` : esc(r.title)}</div></div>
+        <div class="right ${DISC_LV[r.level][1]}">${esc(r.kind)} ${DISC_LV[r.level][0]}</div></div>`).join("") : `<p class="muted small">최근 3일 공시 없음</p>`}
+      ${(b.disclosures_missing || []).length ? `<p class="muted small">공시 확인 불가: ${esc(b.disclosures_missing.join(", "))} (키·연결)</p>` : ""}</div>` : ""}
     ${b.holdings.length ? `<div class="card"><h2>모의 보유 종목</h2>${b.holdings.map((h) => `
       <div class="row small"><div><b>${esc(h.name)}</b> ${h.qty}주<div class="muted">평균 ${fmtNum(h.avg, h.currency)} · 현재 ${fmtNum(h.price, h.currency)}
         ${h.stop || h.target ? `<br>손절 ${fmtNum(h.stop, h.currency)} · 목표 ${fmtNum(h.target, h.currency)}` : ""}</div>
@@ -1629,6 +1648,7 @@ async function renderStock(market, ticker) {
             · 기관 <span class="${dirClass(x.institution)}">${x.institution == null ? "-" : `${x.institution > 0 ? "+" : ""}${Math.round(x.institution).toLocaleString("ko-KR")}`}</span></span></div>`).join("")}
           <p class="muted small">단위 주. ${esc(d.flows.summary.from)}~${esc(d.flows.summary.to)} · 출처 ${esc(d.flows.source)} · ${hhmm(d.flows.fetched_at)} 조회${d.flows.stale ? " (이전 값)" : ""}. 수급은 근거 중 하나일 뿐이에요.</p>`
           : `<p class="muted small">${esc((d.flows && d.flows.text) || "수급 확인 불가")}</p>`}</div>` : ""}
+      <div class="card"><h2>공시·실적 일정</h2>${discBox(d.disclosures)}</div>
       <div class="card"><h2>지금 진입한다면 (신호 카드)</h2>
         <p class="muted small">조건 충족과 상관없이, 마지막 봉 기준으로 손절·목표·R:R을 계산해 본 거예요. R:R 1.5 미만이면 '매매 안 함'.</p>
         ${["swing", "short"].map((k) => d.cards && d.cards[k] ? `<details ${k === "swing" ? "open" : ""}><summary class="small">${k === "swing" ? "스윙" : "단기"} · ${esc(d.cards[k].decision)}</summary>
