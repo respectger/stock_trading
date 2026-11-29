@@ -318,10 +318,19 @@ const TABS = {
             <div class="row"><span>${cur === "KRW" ? "국내 (원)" : "미국 (달러)"}</span>
               <span class="right">${t.cost ? `평가 ${money(t.value, cur)}<br><span class="${dirClass(t.pnl)}">${fmtPrice(t.pnl, cur)} (${fmtPct(t.pnl / t.cost * 100)})</span>` : "확인 불가"}
               ${t.missing ? `<br><span class="muted small">${t.missing}종목은 값이 없어 합계에서 빠짐</span>` : ""}</span></div>`).join("");
-          $("#hd-body").innerHTML = `
-            <div class="card"><h2>합계 <span class="muted small">계좌 ${d.accounts.map((a) => esc(a.label)).join(", ")}</span></h2>
-              ${tot || `<p class="muted small">보유 종목이 없어요.</p>`}</div>
-            <div class="card"><h2>보유 종목 <span class="muted small">${d.items.length}개</span></h2>
+          const pct = (v) => v == null ? "확인 불가" : fmtPct(v);
+          const sums = (d.summaries || []).map((m) => `
+            <div class="card"><h2>계좌 합계 <span class="muted small">${esc(m.account)} · 토스 계산 · 원화</span></h2>
+              <div class="row"><span>평가금액</span><span class="right">${money(m.value, "KRW")}</span></div>
+              <div class="row"><span>매입금액</span><span class="right">${money(m.cost, "KRW")}</span></div>
+              <div class="row"><span>평가손익</span><span class="right ${dirClass(m.pnl)}">${money(m.pnl, "KRW")} (${pct(m.pnl_pct)})</span></div>
+              <div class="row"><span>비용 뺀 손익</span><span class="right ${dirClass(m.pnl_after_cost)}">${money(m.pnl_after_cost, "KRW")} (${pct(m.pnl_after_cost_pct)})</span></div>
+              <div class="row"><span>오늘 손익</span><span class="right ${dirClass(m.daily_pnl)}">${money(m.daily_pnl, "KRW")}</span></div>
+            </div>`).join("");
+          $("#hd-body").innerHTML = `${sums}
+            ${d.items.length ? `<div class="card"><h2>종목 합계 <span class="muted small">통화별</span></h2>${tot}</div>` : ""}
+            <div class="card"><h2>보유 종목 <span class="muted small">${d.items.length}개 · 계좌 ${d.accounts.map((a) => esc(a.label)).join(", ")}</span></h2>
+              ${d.items.length ? "" : `<p class="muted small">지금 보유한 종목이 없어요.</p>`}
               ${d.items.map((h) => { const cur = h.currency || (h.market === "KR" ? "KRW" : "USD"); return `
                 <div class="row small"><div><b>${esc(h.name || h.symbol)}</b> <span class="muted">${esc(h.symbol)}</span>
                   <div class="muted">${h.quantity == null ? "수량 확인 불가" : `${h.quantity}주`} · 평균 ${money(h.avg_price, cur)} · 현재 ${money(h.price, cur)}</div></div>

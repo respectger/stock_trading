@@ -37,7 +37,13 @@ class FakeToss:
 
     def holdings(self, seq):
         self._go(("holdings", seq))
-        return {"summary": {"totalEvaluationAmount": "1"},
+        # 2026-11-29 사용자 PC에서 확인한 맨 위 필드 모양 (items 안 모양은 보유 0종목이라 미확인)
+        return {"totalPurchaseAmount": {"krw": "2100000", "usd": "1575"},
+                "marketValue": {"amount": {"krw": "2610000", "usd": "1957"},
+                                "amountAfterCost": {"krw": "2600000", "usd": "1950"}},
+                "profitLoss": {"amount": {"krw": "510000", "usd": "382"},
+                               "amountAfterCost": {"krw": "500000", "usd": "375"}, "rate": "24.28", "rateAfterCost": "23.8"},
+                "dailyProfitLoss": {"amount": {"krw": "-12000", "usd": "-9"}, "rate": "-0.46"},
                 "items": [{"symbol": "005930", "name": "삼성전자", "quantity": "10", "averagePrice": "150000",
                            "currentPrice": "181000", "currency": "KRW"},
                           {"symbol": "AAPL", "name": "Apple", "quantity": "2", "averagePrice": "300",
@@ -110,6 +116,12 @@ def test_normalize_holding_fills_from_parts():
     assert h["value"] == 660 and h["cost"] == 600 and h["pnl"] == 60 and h["pnl_pct"] == pytest.approx(10)
     assert h["market"] == "US"
     assert tl.normalize_holding({"symbol": "005930"})["pnl"] is None       # 모르면 비워 둠 (추정 안 함)
+    # 금액 객체 {amount: {krw, usd}} 는 종목 통화로 읽음
+    us = tl.normalize_holding({"symbol": "AAPL", "quantity": "1",
+                               "marketValue": {"amount": {"krw": "480000", "usd": "359"}},
+                               "totalPurchaseAmount": {"krw": "400000", "usd": "300"}})
+    assert us["currency"] == "USD" and us["value"] == 359 and us["cost"] == 300 and us["pnl"] == 59
+    assert tl.summary_of([]) is None and tl.summary_of({"items": []}) is None
     assert tl.mask("123-45-678901") == "••••8901"
 
 
@@ -159,6 +171,9 @@ def test_holdings_api_masks_account(app_client, tmp_path):
     assert "678901" not in json.dumps(r, ensure_ascii=False)
     assert r["totals"]["KRW"]["pnl"] == 310000.0 and r["totals"]["USD"]["missing"] == 1
     assert "주문은 나가지 않아요" in r["note"]
+    sm = r["summaries"][0]
+    assert sm["value"] == 2610000 and sm["pnl_after_cost"] == 500000 and sm["daily_pnl"] == -12000
+    assert sm["pnl_pct"] == pytest.approx(510000 / 2100000 * 100) and sm["account"] == "••••8901"
     # 보유는 파일에 저장하지 않는다
     assert not any("678901" in p.read_text(encoding="utf-8", errors="ignore")
                    for p in tmp.rglob("*") if p.is_file())

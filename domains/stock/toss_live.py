@@ -33,18 +33,55 @@ def _short_error(exc: Exception) -> str:
     return s
 
 
-def _num(v) -> float | None:
+def _num(v, cur: str | None = None) -> float | None:
+    """숫자로. 금액 객체면 안을 따라간다: {"amount": {"krw": .., "usd": ..}} → 원하는 통화(없으면 원화)."""
     try:
         if v is None or v == "":
             return None
-        if isinstance(v, dict):          # {"amount": .., "currency": ..} 같은 금액 객체
-            for k in ("amount", "value", "krw", "price"):
+        if isinstance(v, dict):
+            if "amount" in v:
+                return _num(v["amount"], cur)
+            want = (cur or "KRW").lower()
+            for k in (want, want.upper(), "krw", "KRW", "value", "price"):
                 if k in v:
-                    return _num(v[k])
+                    return _num(v[k], cur)
             return None
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+def _sub(d: Any, *path) -> Any:
+    for k in path:
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def summary_of(resp: Any) -> dict | None:
+    """보유 응답 맨 위의 계좌 합계 (토스 계산). 원화 값만 쓴다.
+
+    2026-11-29 사용자 PC에서 확인한 필드: totalPurchaseAmount{krw,usd}, marketValue{amount,amountAfterCost},
+    profitLoss{amount,amountAfterCost,rate,rateAfterCost}, dailyProfitLoss{amount,rate}, items.
+    rate 값의 단위(%, 비율)는 문서로 확인하지 못해 쓰지 않고, 금액으로 직접 나눈다.
+    """
+    if not isinstance(resp, dict):
+        return None
+    cost = _num(_sub(resp, "totalPurchaseAmount"))
+    value = _num(_sub(resp, "marketValue", "amount"))
+    out = {"cost": cost, "value": value,
+           "value_after_cost": _num(_sub(resp, "marketValue", "amountAfterCost")),
+           "pnl": _num(_sub(resp, "profitLoss", "amount")),
+           "pnl_after_cost": _num(_sub(resp, "profitLoss", "amountAfterCost")),
+           "daily_pnl": _num(_sub(resp, "dailyProfitLoss", "amount")), "currency": "KRW"}
+    if all(out[k] is None for k in ("cost", "value", "pnl")):
+        return None
+    if out["pnl"] is not None and cost:
+        out["pnl_pct"] = out["pnl"] / cost * 100
+    if out["pnl_after_cost"] is not None and cost:
+        out["pnl_after_cost_pct"] = out["pnl_after_cost"] / cost * 100
+    return out
 
 
 def _pick(d: dict, *keys) -> Any:
@@ -194,7 +231,7 @@ class TossLive:
         with self._lock:
             try:
                 accounts = _list(c.accounts()) or []
-                out_accounts, items = [], []
+                out_accounts, items, summaries = [], [], []
                 for acc in accounts[:5]:
                     if not isinstance(acc, dict):
                         continue
@@ -203,7 +240,11 @@ class TossLive:
                         continue
                     label = mask(_pick(acc, "accountNo", "accountNumber", "displayAccountNo") or seq)
                     out_accounts.append({"label": label, "type": _pick(acc, "accountType", "type", "productType")})
-                    for h in _list(c.holdings(str(seq))):
+                    resp = c.holdings(str(seq))
+                    sm = summary_of(resp)
+                    if sm:
+                        summaries.append({**sm, "account": label})
+                    for h in _list(resp):
                         if isinstance(h, dict):
                             items.append({**normalize_holding(h), "account": label})
             except Exception as exc:
@@ -212,33 +253,36 @@ class TossLive:
                         **({"previous": self._holdings} if self._holdings else {})}
             self._ok()
             self._holdings = {"ok": True, "configured": True, "accounts": out_accounts, "items": items,
+                              "summaries": summaries,
                               "fetched_at": self.last_ok_at, "source": SOURCE}
             self._holdings_ts = now
             return self._holdings
 
 
 def normalize_holding(h: dict) -> dict:
-    """보유 한 줄을 앱 형식으로. 없는 값은 None (화면에 '확인 불가')."""
+    """보유 한 줄을 앱 형식으로. 없는 값은 None (화면에 '확인 불가'). 금액 객체는 종목 통화로 읽는다."""
     sym = str(_pick(h, "symbol", "stockCode", "code", "ticker") or "")
+    market = _pick(h, "market", "marketCode", "exchange")
+    if not market:
+        market = "KR" if mk.KR_CODE.match(sym.upper()) else ("US" if sym else None)
+    cur = _pick(h, "currency")
+    if isinstance(cur, str):
+        cur = cur.upper()
+    else:
+        cur = "KRW" if market == "KR" else ("USD" if market == "US" else None)
     qty = _num(_pick(h, "quantity", "qty", "holdingQuantity", "balanceQuantity"))
-    avg = _num(_pick(h, "averagePrice", "avgPrice", "purchasePrice", "averagePurchasePrice"))
-    price = _num(_pick(h, "currentPrice", "lastPrice", "price", "marketPrice"))
-    value = _num(_pick(h, "evaluationAmount", "marketValue", "evaluatedAmount", "valuationAmount"))
-    cost = _num(_pick(h, "purchaseAmount", "costAmount", "investedAmount"))
-    pnl = _num(_pick(h, "profitLoss", "unrealizedProfitLoss", "evaluationProfitLoss", "pnl"))
-    pnl_pct = _num(_pick(h, "profitLossRate", "returnRate", "profitRate", "pnlRate"))
+    avg = _num(_pick(h, "averagePrice", "avgPrice", "averagePurchasePrice", "purchasePrice"), cur)
+    price = _num(_pick(h, "currentPrice", "lastPrice", "price", "marketPrice"), cur)
+    value = _num(_pick(h, "marketValue", "evaluationAmount", "evaluatedAmount", "valuationAmount"), cur)
+    cost = _num(_pick(h, "totalPurchaseAmount", "purchaseAmount", "costAmount", "investedAmount"), cur)
+    pnl = _num(_pick(h, "profitLoss", "unrealizedProfitLoss", "evaluationProfitLoss", "pnl"), cur)
     if value is None and qty is not None and price is not None:
         value = qty * price
     if cost is None and qty is not None and avg is not None:
         cost = qty * avg
     if pnl is None and value is not None and cost is not None:
         pnl = value - cost
-    if pnl_pct is None and pnl is not None and cost:
-        pnl_pct = pnl / cost * 100
-    cur = _pick(h, "currency")
-    market = _pick(h, "market", "marketCode", "exchange")
-    if not market:
-        market = "KR" if mk.KR_CODE.match(sym.upper()) else ("US" if sym else None)
+    pnl_pct = pnl / cost * 100 if (pnl is not None and cost) else None   # rate 필드는 단위 미확인이라 안 씀
     return {"symbol": sym, "name": _pick(h, "name", "stockName", "symbolName", "companyName"),
             "market": market, "currency": cur, "quantity": qty, "avg_price": avg, "price": price,
             "value": value, "cost": cost, "pnl": pnl, "pnl_pct": pnl_pct}
