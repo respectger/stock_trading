@@ -4,15 +4,18 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from core.config import ROOT
 from core.store import Store
 from domains.stock import market as mk
 from domains.stock import conditions as cond
-from domains.stock import mock
+from core import backup
+from domains.stock import export, mock
 from domains.stock import risk
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
@@ -94,6 +97,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     prices = PriceService(provider or PublicProvider(cache), cache,
                           ttl_seconds=lambda: refresh_minutes() * 60)
     app.state.prices = prices
+    journal_root = Path(journal_dir).parent if journal_dir else ROOT / "journal"
     signals = SignalService(store, Store(journal_dir or ROOT / "journal" / "signals"), prices)
     app.state.signals = signals
     book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"))
@@ -405,6 +409,30 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             return orders_svc.update_settings(body.whitelist, body.max_orders_per_day)
         except OrderBlocked as exc:
             raise HTTPException(400, str(exc))
+
+    # ---- 내보내기·백업 ----
+    def download(data: bytes, filename: str, media: str) -> Response:
+        return Response(data, media_type=media, headers={
+            "Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"})
+
+    @router.get("/export/{kind}.csv")
+    def export_csv(kind: str):
+        stamp = datetime.now(mk.KST).strftime("%Y%m%d_%H%M")
+        if kind == "signals":
+            data = export.to_csv(list(reversed(store.read("signal_events", []) or [])), export.SIGNAL_COLS)
+        elif kind == "orders":
+            data = export.to_csv(list(reversed(book.orders())), export.ORDER_COLS)
+        elif kind == "requests":
+            data = export.to_csv(export.flatten_requests(orders_svc.requests(limit=10_000)), export.REQUEST_COLS)
+        else:
+            raise HTTPException(404, "내보낼 수 없는 종류예요.")
+        return download(data, f"{kind}_{stamp}.csv", "text/csv; charset=utf-8")
+
+    @router.get("/backup.zip")
+    def backup_zip():
+        data, _ = backup.make_zip(app.state.settings.data_dir, journal_root, ROOT)
+        stamp = datetime.now(mk.KST).strftime("%Y%m%d_%H%M")
+        return download(data, f"stock_backup_{stamp}.zip", "application/zip")
 
     @router.post("/orders")
     def record(body: OrderBody):

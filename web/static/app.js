@@ -418,6 +418,17 @@ const TABS = {
         <button type="submit">저장</button>
         <p id="os-msg" class="muted small"></p>
       </form>
+      <div class="card">
+        <h2>내보내기·백업</h2>
+        <div class="dl">
+          <a class="btnlink" href="/api/export/signals.csv">신호 기록 CSV</a>
+          <a class="btnlink" href="/api/export/orders.csv">모의 주문 CSV</a>
+          <a class="btnlink" href="/api/export/requests.csv">승인 주문 요청 CSV</a>
+          <a class="btnlink" href="/api/backup.zip">전체 백업 (zip)</a>
+        </div>
+        <p class="muted small">CSV는 엑셀에서 바로 열려요. 백업에는 관심종목·조건·기록·설정이 들어 있고 PIN·키는 빠져요.
+          내 기기 보관용이며 외부에 공유하지 마세요.</p>
+      </div>
       <button class="secondary" id="logout">로그아웃</button>`,
     after: async () => {
       $("#logout").addEventListener("click", async () => {

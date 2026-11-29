@@ -99,3 +99,7 @@ button.danger { color: var(--error); border-color: var(--error); }
 .two > *, .seg > *, .field > * { min-width: 0; }
 .seg label { position: relative; }
 .killon { background: var(--error); color: #fff; }
+.dl { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.dl > * { min-width: 0; }
+.btnlink { display: block; text-align: center; padding: 10px; border: 1px solid var(--line); border-radius: 10px;
+  color: var(--text); text-decoration: none; font-size: 14px; }
