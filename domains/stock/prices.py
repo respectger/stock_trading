@@ -48,6 +48,14 @@ def _clean(v) -> float | None:
     return None if math.isnan(f) or math.isinf(f) else f
 
 
+def _text(v) -> str | None:
+    """표의 글자 값. 비었거나 NaN이면 None (pandas NaN이 'nan' 글자로 새지 않게)."""
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return None
+    t = str(v).strip()
+    return None if t.lower() in ("", "nan", "none", "-") else t
+
+
 def _frame_to_bars(df) -> list[Bar]:
     bars: list[Bar] = []
     if df is None or len(df) == 0:
@@ -159,15 +167,13 @@ class PublicProvider:
             try:
                 if market == "KR":
                     df = fdr.StockListing("KRX-DESC")
-                    table = {str(r["Code"]): {"sector": str(r.get("Sector") or "").strip() or None,
-                                              "industry": str(r.get("Industry") or "").strip() or None}
+                    table = {str(r["Code"]): {"sector": _text(r.get("Sector")), "industry": _text(r.get("Industry"))}
                              for _, r in df.iterrows()}
                 else:
                     df = fdr.StockListing("S&P500")
                     fix = {"BRKB": "BRK-B", "BFB": "BF-B"}
                     table = {fix.get(str(r["Symbol"]), str(r["Symbol"]).replace(".", "-")):
-                             {"sector": str(r.get("Sector") or "").strip() or None,
-                              "industry": str(r.get("Industry") or "").strip() or None}
+                             {"sector": _text(r.get("Sector")), "industry": _text(r.get("Industry"))}
                              for _, r in df.iterrows()}
             except Exception:
                 if cached:

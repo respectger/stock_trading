@@ -306,7 +306,16 @@ def run(s: requests.Session, pin: str) -> None:
     for m_, t_ in (("KR", "005930"), ("US", "AAPL")):
         dd = j(s.get(f"{BASE}/api/stocks/{m_}/{t_}"))
         sec, st_ = dd.get("sector") or {}, dd.get("strength") or {}
-        check(f"섹터 분류 {m_}:{t_}", bool(sec.get("sector")), f"{sec.get('sector')} ({sec.get('source')})")
+        dbg = ""
+        if not sec.get("sector") and m_ == "KR":   # 실패하면 원본 표 모양을 남겨 고칠 수 있게
+            try:
+                import FinanceDataReader as fdr_
+                df_ = fdr_.StockListing("KRX-DESC")
+                row_ = df_[df_[df_.columns[0]].astype(str) == t_]
+                dbg = f" · 열 {list(df_.columns)} · 행 {row_.head(1).to_dict('records')}"
+            except Exception as exc:
+                dbg = f" · KRX-DESC 실패 {type(exc).__name__}: {str(exc)[:80]}"
+        check(f"섹터 분류 {m_}:{t_}", bool(sec.get("sector")), f"{sec.get('sector')} ({sec.get('source')}){dbg}")
         check(f"지수 대비 상대강도 {m_}:{t_}", st_.get("rs60") is not None,
               f"60일 {st_.get('ret60', 0):+.1f}% vs {st_.get('index')} {st_.get('idx60', 0):+.1f}%")
     fl = (j(s.get(f"{BASE}/api/stocks/KR/005930")).get("flows") or {})
