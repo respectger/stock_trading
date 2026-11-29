@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 import time
@@ -67,8 +68,8 @@ class PublicProvider:
         self.cache = cache
         self._listing_lock = threading.Lock()
 
-    def bars(self, ticker: str, market: str) -> list[Bar]:
-        start = (datetime.now(KST).date() - timedelta(days=HISTORY_DAYS)).isoformat()
+    def bars(self, ticker: str, market: str, days: int = HISTORY_DAYS) -> list[Bar]:
+        start = (datetime.now(KST).date() - timedelta(days=days)).isoformat()
         if market == "KR":
             import FinanceDataReader as fdr
             df = fdr.DataReader(ticker, start)
@@ -182,6 +183,32 @@ class PriceService:
         self.get(ticker, market)
         cached = self.cache.read(self._key(ticker, market), None)
         return cached["bars"] if cached else []
+
+    def history(self, ticker: str, market: str, years: int) -> dict:
+        """백테스트용 긴 일봉. 하루 한 번만 받아 캐시한다. {"bars", "source", "fetched_at"}"""
+        key = f"hist_{market}_{ticker}_{years}y"
+        with self._lock_for(key):
+            today = datetime.fromtimestamp(self.clock(), KST).date().isoformat()
+            cached = self.cache.read(key, None)
+            if cached and cached["fetched_at"][:10] == today:
+                return cached
+            try:
+                if "days" in inspect.signature(self.provider.bars).parameters:
+                    bars = self.provider.bars(ticker, market, days=int(years * 365.25) + 10)
+                else:                      # 기간을 못 받는 제공자 (테스트용 등)
+                    bars = self.provider.bars(ticker, market)
+                if not bars:
+                    raise ValueError("받은 과거 데이터가 비어 있어요 (종목코드 확인).")
+            except Exception as exc:
+                if cached:
+                    return {**cached, "stale": True}
+                msg = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+                raise ValueError(f"과거 데이터를 가져오지 못했어요: {msg}")
+            now = self.clock()
+            entry = {"bars": bars, "source": SOURCES[market], "stale": False,
+                     "fetched_at": datetime.fromtimestamp(now, KST).isoformat(timespec="seconds")}
+            self.cache.write(key, entry)
+            return entry
 
     def get_many(self, items: list[tuple[str, str]], force: bool = False) -> dict[tuple[str, str], dict]:
         # 동시에 최대 4개만 요청해서 출처에 부담을 주지 않는다.

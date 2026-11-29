@@ -103,3 +103,11 @@ button.danger { color: var(--error); border-color: var(--error); }
 .dl > * { min-width: 0; }
 .btnlink { display: block; text-align: center; padding: 10px; border: 1px solid var(--line); border-radius: 10px;
   color: var(--text); text-decoration: none; font-size: 14px; }
+
+/* 백테스트 표 */
+.tablewrap { overflow-x: auto; margin: 8px 0; }
+table.bt { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+table.bt th, table.bt td { padding: 6px 3px; border-bottom: 1px solid var(--line); text-align: right; vertical-align: top; }
+table.bt thead th { color: var(--muted); font-weight: 600; }
+table.bt tbody th { text-align: left; font-weight: 500; color: var(--muted); }
+.warnbox ul, .preview ul { margin: 6px 0 0; padding-left: 18px; }
