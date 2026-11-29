@@ -24,6 +24,7 @@ from domains.stock.prices import INDEXES
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
 from domains.stock.toss_live import TossLive
+from domains.stock.autotrade import AutoTrader
 from domains.stock.signals import SignalService
 from core.notify import PushService
 
@@ -126,6 +127,25 @@ class TradeNoteBody(BaseModel):
 
 class WeekMemoBody(BaseModel):
     text: str = Field(default="", max_length=2000)
+
+
+class AutoEnableBody(BaseModel):
+    on: bool
+    pin: str = Field(default="", max_length=32)
+
+
+class AutoSettingsBody(BaseModel):
+    max_auto_buys_per_day: int = 4
+    entry_window_min: int = 60
+    max_gap_pct: float = 10.0
+
+
+class AutoStrategyBody(BacktestBody):
+    pass
+
+
+class AutoTogglePatch(BaseModel):
+    enabled: bool
 
 
 class PushSubBody(BaseModel):
@@ -962,6 +982,98 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         return {**res, "totals": tot, "status": toss.status(),
                 "note": "읽기 전용이에요. 모의 계좌·모의 주문과는 따로이며, 이 화면에서 주문은 나가지 않아요."}
 
+    # ---- 모의 자동매매 (CLAUDE.md v0.4 12절 1단계) ----
+    def account_state() -> dict:
+        st = book.settings()
+        led = mock.ledger(book.orders(), st["mock_capital_krw"])
+        keys = set(led["positions"])
+        need_fx = any(m == "US" for _, m in keys)
+        snap = mock.snapshot(led, marks_for(keys), fx_now()["rate"] if need_fx else 1.0)
+        today = now_fn().astimezone(mk.KST).date().isoformat()
+        day = sum(v for at, v in led["realized_events"] if at[:10] == today)
+        month = sum(v for at, v in led["realized_events"] if at[:7] == today[:7])
+        return {"equity_krw": snap["equity_krw"], "day_loss_krw": -min(0.0, day), "month_loss_krw": -min(0.0, month)}
+
+    def auto_build(ticker: str, market: str, side: str, qty: int, price: float, q: dict) -> dict:
+        fx = {"rate": 1.0} if market == "KR" else fx_now()
+        name = names().get((ticker, market), ticker)
+        return book.build(ticker, market, name, side, qty, price, fx["rate"], fx_source=fx.get("source"),
+                          fx_at=fx.get("at"), price_source=q.get("source"), price_at=q.get("fetched_at"),
+                          memo="자동매매(모의)")
+
+    def auto_push(title: str, body: str) -> None:
+        if push.subs():
+            push.send_async(title, body, "/#auto")
+
+    auto = AutoTrader(store, Store(journal_root / "auto"), prices, orders_svc, build_order=auto_build,
+                      risk_check=risk_check, account=account_state, session=mk.session_status,
+                      verify_pin=lambda pin: app.state.auth.check_pin(pin), notify=auto_push, now=now_fn)
+    app.state.auto = auto
+
+    @router.get("/auto")
+    def auto_status():
+        return auto.status()
+
+    @router.put("/auto/enabled")
+    def auto_enabled(body: AutoEnableBody):
+        if body.on and app.state.auth.locked_seconds():
+            raise HTTPException(429, "PIN을 너무 많이 틀렸어요. 잠시 후 다시 시도하세요.")
+        try:
+            return auto.set_enabled(body.on, body.pin)
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.put("/auto/settings")
+    def auto_settings(body: AutoSettingsBody):
+        try:
+            return auto.update_settings(body.max_auto_buys_per_day, body.entry_window_min, body.max_gap_pct)
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/auto/strategies")
+    def auto_add(body: AutoStrategyBody):
+        """전략 등록. 백테스트를 돌려 검증·확인 구간이 모두 플러스여야 받는다 (12절 0단계 게이트)."""
+        try:
+            ticker, market = mk.normalize(body.ticker, body.market)
+            value, n = cond.validate(body.type, body.value, body.n)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        if find(load(), ticker, market) is None:
+            raise HTTPException(400, "관심종목에 있는 종목만 자동매매 전략으로 등록할 수 있어요.")
+        try:
+            report = compute_backtest(ticker, market, body, value, n)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        reports.write(report["id"], report)
+        try:
+            return auto.add_strategy(ticker, market, report["name"], body.type, value, n, body.stop_pct,
+                                     body.target_pct, body.max_days,
+                                     {**report["metrics"], "id": report["id"], "data": report["data"]})
+        except (OrderBlocked, ValueError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.patch("/auto/strategies/{sid}")
+    def auto_toggle(sid: str, body: AutoTogglePatch):
+        try:
+            return auto.set_strategy(sid, body.enabled)
+        except KeyError:
+            raise HTTPException(404, "전략을 찾을 수 없어요.")
+
+    @router.delete("/auto/strategies/{sid}")
+    def auto_delete(sid: str):
+        try:
+            auto.delete_strategy(sid)
+            return {"ok": True}
+        except KeyError:
+            raise HTTPException(404, "전략을 찾을 수 없어요.")
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+
+    @router.post("/auto/run")
+    def auto_run():
+        """지금 한 번 확인 (자동 모드가 켜져 있을 때만 동작, 모의 체결뿐)."""
+        return auto.run_once()
+
     app.include_router(router)
 
     if background:
@@ -984,4 +1096,14 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 time.sleep(60)
 
         threading.Thread(target=loop, name="signal-checker", daemon=True).start()
+        def auto_loop():
+            # 모의 자동매매: 1분마다 확인 (가격은 새로고침 주기 캐시를 쓰므로 호출 한도를 넘지 않음)
+            while True:
+                time.sleep(60)
+                try:
+                    auto.run_once()
+                except Exception as exc:
+                    print(f"[자동매매 확인 실패] {type(exc).__name__}: {str(exc)[:120]}")
+
         threading.Thread(target=brief_loop, name="brief-scheduler", daemon=True).start()
+        threading.Thread(target=auto_loop, name="auto-trader", daemon=True).start()

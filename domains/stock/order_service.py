@@ -13,7 +13,14 @@
 - 일일·월간 손실 한도 도달 시 매수 차단 (risk 모듈).
 - 모든 요청·승인·거절·차단·만료를 감사 로그(journal/orders/날짜.jsonl)에 남긴다.
 
-실계좌 모드는 구현하지 않았다. 도입하려면 별도 논의(사용자 설정 파일 전환, 거래용 키 분리, 소액)가 필요하다.
+자동 모드 (CLAUDE.md v0.4 12절 1단계, 모의 자동매매)
+- 사용자가 PIN으로 켠 자동 모드에서 전략 엔진(autotrade.py, 규칙 코드)이 요청한 주문만 auto_fill 로 모의 체결한다.
+- 주문 모듈이 직접 자동 모드가 켜져 있는지(auto_settings.enabled) 다시 확인한다. 꺼져 있으면 차단.
+- kill switch·화이트리스트·자동 매수 하루 횟수·리스크 재계산을 똑같이 적용한다.
+  청산(매도)은 위험을 줄이는 쪽이라 하루 횟수 제한에 넣지 않는다 (손절이 막히지 않게).
+- 자동 모드도 모의 체결뿐이다. 실제 주문 API 호출 코드는 없다.
+
+실계좌 모드는 구현하지 않았다. 도입하려면 12절 게이트 통과 후 사용자가 설정 파일에서 직접 켜야 한다.
 """
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ from domains.stock import mock, risk
 from domains.stock.market import KST
 
 MODE = "mock"                 # 유일하게 지원하는 모드
+AUTO_DEFAULT_MAX_BUYS = 4     # 자동 모의 매수 하루 횟수 기본값
 REQUEST_TTL_SECONDS = 300
 DEFAULTS = {"kill_switch": False, "whitelist": [], "max_orders_per_day": 3}
 
@@ -175,6 +183,41 @@ class OrderService:
             self.store.write("order_requests", reqs)
             self._log("order_approved_filled_mock", {"id": req_id, "mock_order_id": filled["id"]})
             return req
+
+    # ---- 자동 모드 (모의) ----
+    def _auto_buys_today(self) -> int:
+        today = self.now().date().isoformat()
+        return sum(1 for o in self.book.orders() if o.get("via") == "auto_mock" and o["side"] == "buy"
+                   and not o.get("voided") and o.get("at", "")[:10] == today)
+
+    def auto_fill(self, order: dict, risk_result: dict | None, strategy_id: str, reason: str) -> dict:
+        """전략 엔진의 요청을 모의 체결한다. 막히면 OrderBlocked (감사 로그에 사유)."""
+        with self._lock:
+            auto = self.store.read("auto_settings", {}) or {}
+            try:
+                if not auto.get("enabled"):
+                    raise OrderBlocked("자동 모드가 꺼져 있어요.")
+                s = self.settings()
+                if s["kill_switch"]:
+                    raise OrderBlocked("kill switch가 켜져 있어 자동 주문을 멈췄어요.")
+                if f"{order['market']}:{order['ticker']}" not in s["whitelist"]:
+                    raise OrderBlocked(f"{order['market']}:{order['ticker']} 는 화이트리스트에 없어요.")
+                if order["side"] == "buy":
+                    limit = int(auto.get("max_auto_buys_per_day", AUTO_DEFAULT_MAX_BUYS))
+                    if self._auto_buys_today() >= limit:
+                        raise OrderBlocked(f"오늘 자동 매수 횟수 한도({limit}회)에 도달했어요.")
+                self._check_risk(order, risk_result)
+                filled = self.book.add({**order, "id": secrets.token_hex(4),
+                                        "at": self.now().isoformat(timespec="seconds"),
+                                        "via": "auto_mock", "strategy_id": strategy_id, "auto_reason": reason})
+            except (OrderBlocked, mock.OrderError) as exc:
+                self._log("auto_order_blocked", {"strategy_id": strategy_id, "order": _brief(order),
+                                                 "reason": str(exc)})
+                raise OrderBlocked(str(exc))
+            self._log("auto_filled_mock", {"strategy_id": strategy_id, "mock_order_id": filled["id"],
+                                           "order": _brief(order), "risk": _risk_brief(risk_result),
+                                           "reason": reason})
+            return filled
 
     def reject(self, req_id: str) -> dict:
         with self._lock:
