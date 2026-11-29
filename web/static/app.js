@@ -84,6 +84,7 @@ const TABS = {
     title: "관심종목",
     render: () => `
       <div id="sessions" class="sessions"></div>
+      <a class="btnlink" href="#screen">시장에서 후보 찾기 (스크리닝) ›</a>
       <details class="card" id="add-card">
         <summary>종목 추가</summary>
         <form id="add-form" class="add-form">
@@ -135,6 +136,45 @@ const TABS = {
         }
       });
       await load(false);
+    },
+  },
+  screen: {
+    title: "시장 스크리닝",
+    nav: "watchlist",
+    render: () => `
+      <div id="sc-root"><a href="#watchlist" class="back">‹ 관심종목</a>
+      <div class="card"><h2>관심종목 밖에서 후보 찾기</h2>
+        <p class="muted small">전체 종목 목록에서 거래대금·주가 하한과 관리종목·스팩·우선주 제외를 거친 뒤, 거래대금 상위 종목의 일봉으로
+          <b>스윙</b>(종가 &gt; 20일선 &gt; 60일선, 지수보다 강함, RSI 50~75)과 <b>단기</b>(거래량 2배 이상 + 하루 +2% 이상)를 골라요. 1~3분 걸릴 수 있어요.</p>
+        <div class="two"><select id="sc-market"><option value="KR">국내 (KRX 전체)</option><option value="US">미국 (S&amp;P 500)</option></select>
+          <select id="sc-n"><option value="40">상위 40개 훑기</option><option value="80" selected>상위 80개 훑기</option><option value="150">상위 150개 훑기</option></select></div>
+        <button id="sc-run" class="small-btn">스크리닝</button><p id="sc-msg" class="muted small" role="alert"></p></div>
+      <div id="sc-out"></div></div>`,
+    after: async () => {
+      const show = async () => {
+        try { $("#sc-out").innerHTML = renderScreen(await api(`/api/screen/${$("#sc-market").value}`)); }
+        catch (err) { $("#sc-out").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+      };
+      $("#sc-market").addEventListener("change", show);
+      $("#sc-run").addEventListener("click", async () => {
+        $("#sc-run").disabled = true; $("#sc-msg").textContent = "종목 목록과 일봉을 받는 중… (화면을 닫지 마세요)";
+        try {
+          const d = await api("/api/screen", { method: "POST", body: JSON.stringify({ market: $("#sc-market").value, scan_n: Number($("#sc-n").value) }) });
+          $("#sc-out").innerHTML = renderScreen(d); $("#sc-msg").textContent = "";
+        } catch (err) { $("#sc-msg").textContent = err.message; }
+        $("#sc-run").disabled = false;
+      });
+      $("#sc-out").addEventListener("click", async (e) => {
+        const b = e.target.closest("button[data-add]");
+        if (!b) return;
+        const c = JSON.parse(b.dataset.add);
+        b.disabled = true; b.textContent = "추가 중…";
+        try {
+          await api("/api/watchlist", { method: "POST", body: JSON.stringify({ ticker: c.ticker, market: c.market, name: c.name }) });
+          b.textContent = "관심종목에 추가됨";
+        } catch (err) { b.disabled = false; b.textContent = "관심종목 추가"; b.insertAdjacentHTML("afterend", `<span class="error small"> ${esc(err.message)}</span>`); }
+      });
+      await show();
     },
   },
   signals: {
@@ -1130,6 +1170,36 @@ function renderAuto(d) {
     <div class="rule"><div class="rule-top"><span><b>${esc(AUTO_ACT[e.action] || e.action)}</b> ${esc(e.name || "")}</span>
       <span class="muted small">${esc((e.at || "").slice(5, 16).replace("T", " "))}</span></div>
       <div class="muted small">${esc(e.detail)}</div></div>`).join("") : `<p class="muted small">아직 기록이 없어요.</p>`;
+}
+
+function renderScreen(d) {
+  if (!d || !d.created_at) return `<p class="muted small">아직 스크리닝한 적이 없어요.</p>`;
+  const cur = d.market === "KR" ? "KRW" : "USD";
+  const u = d.universe, ex = u.excluded || {};
+  const cards = d.candidates.map((c) => {
+    const r = c.risk || {};
+    const add = esc(JSON.stringify({ ticker: c.ticker, market: c.market, name: c.name }));
+    return `<div class="rule"><div class="rule-top"><div><b>${esc(c.name)}</b> <span class="muted small">${esc(c.market)}:${esc(c.ticker)}</span></div>
+      <span class="pill">${esc(c.style_label)}</span></div>
+      <div class="small">${c.why.map(esc).join(" · ")}</div>
+      <div class="small">진입 ${fmtPrice(c.entry, cur)} 근처 · 손절 ${fmtPrice(c.stop, cur)} (-${c.stop_pct}%) · 목표 ${fmtPrice(c.target, cur)} (+${c.target_pct}%) · 최대 ${c.max_days}거래일
+        · R:R ${r.rr == null ? "-" : r.rr.toFixed(2)}</div>
+      <div class="muted small">반증: ${esc(c.falsify)}</div>
+      <div class="muted small">리스크 점검: ${r.ok ? `통과, 제안 ${r.qty}주 (모의 계좌 기준)` : `막힘 · ${(r.problems || []).map(esc).join(" ")}`} · 확신도 ${esc(c.confidence)} (${esc(c.confidence_why)})</div>
+      <div class="muted small">${mdate(c.bar_date)} 봉 기준 · 20일 평균 거래대금 ${fmtPrice(c.amount20, cur)}</div>
+      <div class="rule-actions">${c.in_watchlist ? `<span class="muted small">이미 관심종목</span>`
+        : `<button class="secondary small-btn" data-add="${add}">관심종목 추가</button>`}</div></div>`;
+  }).join("");
+  return `<div class="card"><h2>후보 <span class="muted small">스윙 ${d.counts.swing} · 단기 ${d.counts.short}</span></h2>
+    <p class="small">${esc(d.created_at.slice(5, 16).replace("T", " "))} · ${esc(d.session)} · 전체 ${u.total}개 → 필터 후 ${u.after_filter}개 → ${d.scanned}개 훑음</p>
+    ${cards || `<p class="muted small">조건에 맞는 후보가 없어요. 오늘은 해당 없음 (기본값은 '매매 안 함').</p>`}
+    <details><summary class="small">제외·출처</summary>
+      <p class="muted small">제외: 거래대금 부족 ${ex.low_amount ?? 0} · 주가 하한 ${ex.low_price ?? 0} · 관리종목 ${ex.warning ?? 0} · 스팩 ${ex.spac ?? 0} · 우선주 ${ex.preferred ?? 0} · 값 없음 ${ex.no_data ?? 0}
+        · 일봉 부족 ${d.no_data} · 20일 평균 거래대금 부족 ${d.thin}</p>
+      <p class="muted small">종목 목록: ${esc(u.source || "-")} (${esc(u.date || "-")}${u.stale ? ", 오늘 못 받아 이전 목록" : ""}) · 일봉: ${esc(d.bars_source)} · 지수 ${esc(d.index.ticker)}${d.index.ok ? "" : " 확인 불가"}</p>
+    </details>
+    ${d.notes.map((n) => `<p class="muted small">${esc(n)}</p>`).join("")}
+    <p class="muted small">금융 자문이 아니며 최종 판단과 책임은 사용자에게 있어요.</p></div>`;
 }
 
 function renderFinder(f) {

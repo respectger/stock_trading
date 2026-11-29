@@ -21,9 +21,11 @@ from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
 from domains.stock import finder
+from domains.stock import screener as scr
+from concurrent.futures import ThreadPoolExecutor
 from domains.stock.prices import INDEXES
 from domains.stock.order_service import OrderBlocked, OrderService
-from domains.stock.prices import FX_KEY, PriceService, PublicProvider
+from domains.stock.prices import FX_KEY, SOURCES, PriceService, PublicProvider
 from domains.stock.toss_live import TossLive
 from domains.stock.autotrade import AutoTrader
 from domains.stock.signals import SignalService
@@ -148,6 +150,13 @@ class AutoStrategyBody(BacktestBody):
 class FinderBody(BaseModel):
     years: int = Field(5, ge=3, le=10)
     slippage_pct: float = Field(0.1, ge=0, le=5)
+
+
+class ScreenBody(BaseModel):
+    market: str = Field("KR", pattern="^(KR|US)$")
+    scan_n: int = Field(scr.SCAN_DEFAULT, ge=10, le=scr.SCAN_MAX)
+    min_amount: float | None = Field(None, gt=0)
+    min_price: float | None = Field(None, gt=0)
 
 
 class AutoTogglePatch(BaseModel):
@@ -1110,6 +1119,96 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         Store(journal_root / "auto").append_jsonl(now.date().isoformat(), {
             "event": "auto_finder_run", "at": out["created_at"], "tested": out["tested"], "passed": out["passed"],
             "strong": out["strong"], "params": out["params"]})
+        return out
+
+    # ---- 시장 스크리닝 (screening 스킬): 관심종목 밖 후보 ----
+    @router.get("/screen/{market}")
+    def screen_last(market: str):
+        m = market.upper()
+        if m not in mk.MARKETS:
+            raise HTTPException(400, "시장은 KR 또는 US만 돼요.")
+        return store.read(f"screen_{m}", None) or {"market": m, "candidates": [], "scanned": 0}
+
+    @router.post("/screen")
+    def screen_run(body: ScreenBody):
+        """종목 목록 → 공통 필터 → 거래대금 상위 N개 일봉 → 스윙·단기 필터 → 신호 카드 초안 + 리스크 점검."""
+        m = body.market
+        uni_fn = getattr(prices.provider, "universe", None)
+        if uni_fn is None:
+            raise HTTPException(400, "이 데이터 제공자는 종목 목록을 지원하지 않아요.")
+        try:
+            uni = uni_fn(m)
+        except Exception as exc:
+            msg = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+            raise HTTPException(502, f"종목 목록을 가져오지 못했어요: {msg}")
+        d = scr.DEFAULTS[m]
+        min_amount = body.min_amount or d["min_amount"]
+        min_price = body.min_price or d["min_price"]
+        rows = [{**r, "market": m} for r in uni["rows"]]
+        kept, excluded = scr.filter_universe(rows, m, min_amount, min_price)
+        watched = {(it["ticker"], it["market"]) for it in load()}
+        scan = kept[:body.scan_n]
+        sess = mk.session_status(m, now_fn())
+        today = now_fn().astimezone(mk.MARKETS[m]["tz"]).date().isoformat() if sess["state"] == "open" else None
+        idx_bars, idx_res = prices.public_bars(scr.INDEX_FOR[m], "IDX")
+        idx_bars = scr.completed(idx_bars, today)
+
+        def one(r):
+            try:
+                bars, res = prices.public_bars(r["ticker"], m)
+                return r, scr.features(scr.completed(bars, today), idx_bars), res.get("error")
+            except Exception as exc:     # 한 종목 실패가 전체를 막지 않게
+                return r, None, str(exc)[:120]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:   # 출처 부담을 줄이려고 동시에 4개만
+            got = list(pool.map(one, scan))
+        picks = {"swing": [], "short": []}
+        no_feat, thin = 0, 0
+        for r, f, _err in got:
+            if f is None:
+                no_feat += 1
+                continue
+            if f["amount20"] < min_amount:        # 하루만 많았던 종목 제외: 20일 평균으로 다시 확인
+                thin += 1
+                continue
+            for style in picks:
+                ok, score, why = scr.match(f, style)
+                if ok:
+                    picks[style].append((score, r, f, why))
+        cands = []
+        for style, lst in picks.items():
+            lst.sort(key=lambda x: -x[0])
+            for score, r, f, why in lst[:scr.MAX_PER_STYLE]:
+                c = scr.card(r, f, style, why)
+                c["in_watchlist"] = (r["ticker"], m) in watched
+                c["score"] = score
+                try:
+                    rc = risk_check(r["ticker"], m, c["entry"], c["stop"], c["target"])
+                    c["risk"] = {"ok": rc.get("ok"), "qty": rc.get("qty"), "rr": rc.get("rr"),
+                                 "problems": rc.get("blocked", [])[:3], "binding": rc.get("binding")}
+                except HTTPException as exc:
+                    c["risk"] = {"ok": False, "qty": 0, "rr": None, "problems": [str(exc.detail)]}
+                cands.append(c)
+        now = now_fn().astimezone(mk.KST)
+        out = {"market": m, "created_at": now.isoformat(timespec="seconds"), "session": sess["label"],
+               "universe": {"source": uni.get("source"), "date": uni.get("date"), "stale": bool(uni.get("stale")),
+                            "total": len(rows), "after_filter": len(kept), "excluded": excluded},
+               "params": {"scan_n": body.scan_n, "min_amount": min_amount, "min_price": min_price},
+               "scanned": len(scan), "no_data": no_feat, "thin": thin,
+               "index": {"ticker": scr.INDEX_FOR[m], "source": idx_res.get("source"), "ok": bool(idx_bars)},
+               "bars_source": SOURCES[m], "candidates": cands,
+               "counts": {s: len(v) for s, v in picks.items()},
+               "notes": [
+                   "필터는 가설이에요. 후보는 추천이 아니며, 확신도는 백테스트 전이라 '낮음'이에요.",
+                   "관심종목에 추가한 뒤 자동매매 화면의 '게이트 통과 전략 찾기'로 먼저 검증하세요.",
+                   "완성된 일봉만 써요 (장중이면 오늘 봉 제외). 과거 데이터이며 미래를 보장하지 않아요.",
+               ]}
+        store.write(f"screen_{m}", out)
+        Store(journal_root / "screening").append_jsonl(now.date().isoformat(), {
+            "event": "screen_run", "at": out["created_at"], "market": m, "params": out["params"],
+            "universe": out["universe"], "scanned": out["scanned"],
+            "candidates": [{k: c[k] for k in ("ticker", "name", "style", "bar_date", "entry", "stop", "target",
+                                              "why", "falsify")} | {"risk_ok": c["risk"]["ok"]} for c in cands]})
         return out
 
     @router.post("/auto/run")

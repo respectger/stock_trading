@@ -125,6 +125,61 @@ class PublicProvider:
             self.cache.write("krx_names", {"date": today, "names": names})
             return names
 
+    def universe(self, market: str) -> dict:
+        """스크리닝용 종목 목록 (하루 한 번 캐시). {"rows": [{ticker,name,close,amount,dept}], "source", "date"}
+
+        국내: KRX 전체 상장 목록의 마지막 거래일 종가·거래대금 (FinanceDataReader StockListing).
+        미국: S&P 500 구성 종목 + 최근 1개월 일봉 한 번에 받아 20일 평균 거래대금 (yfinance download).
+        """
+        with self._listing_lock:
+            today = datetime.now(KST).date().isoformat()
+            key = f"universe_{market}"
+            cached = self.cache.read(key, None)
+            if cached and cached.get("date") == today:
+                return cached
+            try:
+                out = self._kr_universe() if market == "KR" else self._us_universe()
+            except Exception:
+                if cached:                 # 오늘 못 받으면 이전 목록이라도 쓴다 (날짜 표시)
+                    return {**cached, "stale": True}
+                raise
+            out = {**out, "date": today, "fetched_at": datetime.now(KST).isoformat(timespec="seconds")}
+            self.cache.write(key, out)
+            return out
+
+    @staticmethod
+    def _kr_universe() -> dict:
+        import FinanceDataReader as fdr
+        df = fdr.StockListing("KRX")
+        rows = []
+        for _, r in df.iterrows():
+            rows.append({"ticker": str(r.get("Code")), "name": str(r.get("Name")),
+                         "close": _clean(r.get("Close")), "amount": _clean(r.get("Amount")),
+                         "dept": str(r.get("Dept") or ""), "segment": str(r.get("Market") or "")})
+        return {"rows": rows, "source": "FinanceDataReader StockListing('KRX') (KRX 상장 목록, 마지막 거래일 기준)"}
+
+    @staticmethod
+    def _us_universe() -> dict:
+        import FinanceDataReader as fdr
+        import yfinance as yf
+        lst = fdr.StockListing("S&P500")
+        # 목록에 점 없이 오는 클래스 주식(BRKB, BFB)은 yfinance 형식(BRK-B, BF-B)으로 바꾼다
+        fix = {"BRKB": "BRK-B", "BFB": "BF-B"}
+        names = {fix.get(str(s), str(s).replace(".", "-")): str(n) for s, n in zip(lst["Symbol"], lst["Name"])}
+        df = yf.download(list(names), period="1mo", interval="1d", auto_adjust=False,
+                         progress=False, threads=True, group_by="column")
+        closes, vols = df["Close"], df["Volume"]
+        rows = []
+        for t, n in names.items():
+            c = closes[t].dropna() if t in closes else None
+            v = vols[t].dropna() if t in vols else None
+            if c is None or v is None or len(c) == 0:
+                rows.append({"ticker": t, "name": n, "close": None, "amount": None})
+                continue
+            amt = (c * v).dropna().tail(20)
+            rows.append({"ticker": t, "name": n, "close": _clean(c.iloc[-1]),
+                         "amount": _clean(amt.mean()) if len(amt) else None})
+        return {"rows": rows, "source": "FinanceDataReader S&P 500 구성 종목 + yfinance 최근 1개월 일봉 (20일 평균 거래대금)"}
 
     @staticmethod
     def _naver_name(ticker: str) -> str | None:
@@ -261,6 +316,12 @@ class PriceService:
             "stale": stale,
             "error": error,
         }
+
+    def public_bars(self, ticker: str, market: str) -> tuple[list[Bar], dict]:
+        """공개 시세 일봉만 (토스 현재가를 묻지 않음: 많은 종목을 훑을 때 호출 한도 보호)."""
+        res = self._get_public(ticker, market)
+        cached = self.cache.read(self._key(ticker, market), None) if res.get("ok") else None
+        return (cached["bars"] if cached else []), res
 
     def bars(self, ticker: str, market: str) -> list[Bar]:
         self.get(ticker, market)

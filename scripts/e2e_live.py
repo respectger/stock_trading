@@ -296,6 +296,17 @@ def run(s: requests.Session, pin: str) -> None:
           (f"등록됨, 확인 구간 {ar.json()['backtest']['out_sample_return_pct']:+.1f}%" if ar.ok else gate_msg[:100]))
     check("자동 모드 켜기는 PIN 필요", s.put(f"{BASE}/api/auto/enabled", json={"on": True, "pin": "0"}).status_code == 400)
     check("꺼진 상태에서 실행 안 함", j(s.post(f"{BASE}/api/auto/run")).get("ran") is False)
+    # ---- 시장 스크리닝 (실제 종목 목록 + 일봉) ----
+    for m in ("KR", "US"):
+        sr = s.post(f"{BASE}/api/screen", json={"market": m, "scan_n": 10}, timeout=300)
+        sd = sr.json() if sr.ok else {}
+        check(f"스크리닝 {m} (목록·필터·일봉)", sr.ok and sd["universe"]["after_filter"] > 0 and sd["scanned"] > 0
+              and sd["no_data"] < sd["scanned"],
+              (f"전체 {sd['universe']['total']} → 필터 {sd['universe']['after_filter']} → 훑음 {sd['scanned']}, "
+               f"후보 스윙 {sd['counts']['swing']}·단기 {sd['counts']['short']}") if sr.ok else sr.text[:120])
+        if sr.ok and sd["candidates"]:
+            c0 = sd["candidates"][0]
+            check(f"스크리닝 {m} 후보 카드 (손절<진입<목표, 반증)", c0["stop"] < c0["entry"] < c0["target"] and bool(c0["falsify"]))
     check("알림 키 준비", len(j(s.get(f"{BASE}/api/push/key")).get("public_key", "")) > 80)
     check("로그아웃", s.post(f"{BASE}/api/logout").ok and s.get(f"{BASE}/api/watchlist").status_code == 401)
 
@@ -314,7 +325,7 @@ def screenshots(pin: str) -> None:
         page.fill("input[type=password]", pin)
         page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
-        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief", "journal", "holdings", "auto"], 1):
+        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief", "journal", "holdings", "auto", "screen"], 1):
             page.goto(f"{BASE}/#{tab}")
             page.wait_for_timeout(2500)
             page.screenshot(path=str(OUT / f"{i}_{tab.replace('/', '_')}.png"), full_page=True)
