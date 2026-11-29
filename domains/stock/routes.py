@@ -17,6 +17,7 @@ from domains.stock import conditions as cond
 from core import backup
 from domains.stock import export, mock
 from domains.stock import risk
+from domains.stock import backtest as bt
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
 from domains.stock.signals import SignalService
@@ -85,6 +86,19 @@ class MockSettingsBody(BaseModel):
     fee_pct_us: float = Field(ge=0, le=5)
 
 
+class BacktestBody(BaseModel):
+    ticker: str = Field(max_length=12)
+    market: str = Field(default="AUTO", max_length=4)
+    type: str = Field(max_length=20)
+    value: float | None = None
+    n: int | None = None
+    stop_pct: float = Field(5, gt=0, le=50)
+    target_pct: float = Field(10, gt=0, le=200)
+    max_days: int = Field(20, ge=1, le=250)
+    years: int = Field(5, ge=1, le=10)
+    slippage_pct: float = Field(0.1, ge=0, le=5)
+
+
 class PushSubBody(BaseModel):
     subscription: dict
     label: str = Field("", max_length=40)
@@ -95,7 +109,7 @@ class PushEndpointBody(BaseModel):
 
 
 def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, background=False,
-             orders_dir=None, push_session=None) -> None:
+             orders_dir=None, push_session=None, reports_dir=None) -> None:
     """background=True 면 앱이 켜져 있는 동안 새로고침 주기마다 조건을 확인한다 (run.py 에서 켬)."""
     store: Store = app.state.store
     cache = Store(cache_dir or ROOT / "data" / "cache" / "prices")
@@ -485,6 +499,86 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             store.write("app_settings", prev)
             raise HTTPException(400, f"이 시작 자금으로는 기존 기록이 맞지 않아요: {exc}")
         return book.settings()
+
+    # ---- 조건 백테스트 ----
+    reports = Store(reports_dir or ROOT / "reports" / "backtests")
+
+    def report_list() -> list[dict]:
+        return store.read("backtest_index", []) or []
+
+    @router.post("/backtest")
+    def run_backtest(body: BacktestBody):
+        try:
+            ticker, market = mk.normalize(body.ticker, body.market)
+            value, n = cond.validate(body.type, body.value, body.n)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        try:
+            hist = prices.history(ticker, market, body.years)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        bars = hist["bars"]
+        cur = mk.MARKETS[market]["currency"]
+        rule = {"type": body.type, "value": value, "n": n}
+        s_ = book.settings()
+        fee = s_["fee_pct_kr"] if market == "KR" else s_["fee_pct_us"]
+        tax = s_["tax_pct_kr_sell"] if market == "KR" else 0.0
+        try:
+            res = bt.run(rule, bars, cur, stop_pct=body.stop_pct, target_pct=body.target_pct,
+                         max_days=body.max_days, fee_pct=fee, sell_tax_pct=tax, slip_pct=body.slippage_pct,
+                         warmup=min((n or 14) + 1, len(bars) // 3))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        name = next((it["name"] for it in load() if it["ticker"] == ticker and it["market"] == market), None)
+        if not name:
+            try:
+                name = prices.provider.name(ticker, market) or ticker
+            except Exception:
+                name = ticker
+        limits = [
+            "일봉 데이터라 하루 안에서 손절과 목표 중 무엇이 먼저였는지 알 수 없어, 둘 다 닿은 날은 손절로 계산했어요.",
+            "배당은 넣지 않았어요 (주식 분할은 출처에서 조정된 가격).",
+            "지금 고른 한 종목만 본 결과라, 상장폐지 종목이 빠지는 생존 편향을 점검하지 못했어요.",
+            "신호 다음 날 시가에 산다고 가정했어요. 실제 체결가는 다를 수 있어요.",
+        ]
+        if fee == 0 and tax == 0:
+            limits.insert(0, "수수료·세금이 0으로 설정돼 있어요. 설정 탭 모의 계좌에서 증권사 값을 넣으면 더 정확해져요.")
+        if body.type.startswith("price_"):
+            limits.append("고정 가격 조건은 몇 년 전 가격대에서는 의미가 다를 수 있어요.")
+        if hist.get("stale"):
+            limits.append("오늘 과거 데이터를 새로 받지 못해 이전에 받은 값을 썼어요.")
+        now = datetime.now(mk.KST)
+        report = {
+            "id": f"{now:%Y%m%d_%H%M%S}_{market}_{ticker}", "created_at": now.isoformat(timespec="seconds"),
+            "ticker": ticker, "market": market, "name": name, "currency": cur,
+            "rule": rule, "rule_text": cond.describe(rule, cur),
+            "params": {"stop_pct": body.stop_pct, "target_pct": body.target_pct, "max_days": body.max_days,
+                       "years": body.years, "fee_pct": fee, "sell_tax_pct": tax, "slippage_pct": body.slippage_pct},
+            "data": {"source": hist["source"], "fetched_at": hist["fetched_at"], "bars": len(bars),
+                     "first": bars[0]["date"], "last": bars[-1]["date"]},
+            **res, "limits": limits,
+            "disclaimer": "과거 성과이며 미래를 보장하지 않아요. 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있어요.",
+        }
+        reports.write(report["id"], report)
+        f = res["metrics"]["full"]
+        idx = [{"id": report["id"], "created_at": report["created_at"], "name": name, "ticker": ticker,
+                "market": market, "rule_text": report["rule_text"], "verdict": res["verdict"]["level"],
+                "total_return_pct": f.get("total_return_pct"), "trades": f.get("trades")}] + report_list()
+        store.write("backtest_index", idx[:30])
+        return report
+
+    @router.get("/backtests")
+    def list_backtests():
+        return {"reports": report_list()}
+
+    @router.get("/backtests/{report_id}")
+    def get_backtest(report_id: str):
+        if report_id not in {r["id"] for r in report_list()}:
+            raise HTTPException(404, "리포트를 찾을 수 없어요.")
+        data = reports.read(report_id, None)
+        if not data:
+            raise HTTPException(404, "리포트 파일이 없어요.")
+        return data
 
     # ---- 휴대폰 알림 (웹 푸시) ----
     @router.get("/push/key")

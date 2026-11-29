@@ -152,6 +152,7 @@ const TABS = {
         </form>
       </details>
       <div class="card"><h2>내 조건</h2><div id="rules"><p class="muted">불러오는 중…</p></div></div>
+      <a class="btnlink" href="#backtest">조건 백테스트 · 지난 리포트 ›</a>
       <div class="card"><h2>신호 기록</h2><div id="events"></div></div>
       <p class="muted small">신호는 내가 정한 조건이 맞았다는 표시일 뿐 매수·매도 추천이 아니에요.
         앱(검은 창)이 켜져 있는 동안 새로고침 주기마다 확인하고, 같은 조건은 하루(같은 날짜 봉)에 한 번만 기록해요.
@@ -166,7 +167,7 @@ const TABS = {
           $("#rules").innerHTML = `<p class="error">${esc(err.message)}</p>`;
         }
       };
-      const d = await load();
+      let d = await load();
       if (!d) return;
       const sel = $("#r-stock");
       sel.innerHTML = d.stocks.length
@@ -207,14 +208,109 @@ const TABS = {
         try {
           if (btn.dataset.act === "toggle") {
             await api(`/api/signals/rules/${id}`, { method: "PATCH", body: JSON.stringify({ enabled: btn.dataset.on !== "1" }) });
+          } else if (btn.dataset.act === "bt") {
+            const r = (d.rules || []).find((x) => x.id === id) || {};
+            sessionStorage.setItem("btPreset", JSON.stringify({ stock: `${r.market}/${r.ticker}`, type: r.type, value: r.value, n: r.n }));
+            location.hash = "#backtest";
+            return;
           } else if (btn.dataset.act === "del") {
             if (btn.dataset.confirm !== "1") { btn.dataset.confirm = "1"; btn.textContent = "한 번 더"; return; }
             await api(`/api/signals/rules/${id}`, { method: "DELETE" });
           }
-          await load();
+          d = (await load()) || d;
         } catch (err) { alertInline(err.message); }
       });
       api("/api/settings").then((s) => scheduleRefresh(s.refresh_minutes, load)).catch(() => {});
+    },
+  },
+  backtest: {
+    title: "조건 백테스트",
+    nav: "signals",
+    render: () => `
+      <a href="#signals" class="back">‹ 신호</a>
+      <form class="card add-form" id="bt-form">
+        <h2>조건을 과거 데이터로 시험하기</h2>
+        <label class="field"><span>종목</span><select id="b-stock" required></select></label>
+        <label class="field"><span>조건</span><select id="b-type"></select></label>
+        <div class="two">
+          <input id="b-value" type="number" step="any" inputmode="decimal" placeholder="값">
+          <input id="b-n" type="number" step="1" inputmode="numeric" placeholder="기간 N일">
+        </div>
+        <div class="two">
+          <label class="field"><span>손절 (%)</span><input id="b-stop" type="number" min="0.1" max="50" step="any" value="5" inputmode="decimal"></label>
+          <label class="field"><span>목표 (%)</span><input id="b-target" type="number" min="0.1" max="200" step="any" value="10" inputmode="decimal"></label>
+        </div>
+        <div class="two">
+          <label class="field"><span>최대 보유일</span><input id="b-days" type="number" min="1" max="250" step="1" value="20" inputmode="numeric"></label>
+          <label class="field"><span>기간</span><select id="b-years">${[1, 3, 5, 10].map((y) => `<option value="${y}" ${y === 5 ? "selected" : ""}>최근 ${y}년</option>`).join("")}</select></label>
+        </div>
+        <label class="field"><span>슬리피지 (%)</span><input id="b-slip" type="number" min="0" max="5" step="any" value="0.1" inputmode="decimal"></label>
+        <p class="muted small">신호가 난 다음 날 시가에 사고, 손절·목표·최대 보유일 중 먼저 오는 것에 판다고 가정해요.
+          수수료·세금은 설정 탭 모의 계좌 값을 써요.</p>
+        <button type="submit" id="b-btn">백테스트 실행</button>
+        <p id="b-msg" class="error small" role="alert"></p>
+      </form>
+      <div id="bt-result"></div>
+      <div class="card"><h2>지난 리포트</h2><div id="bt-list"><p class="muted small">불러오는 중…</p></div></div>`,
+    after: async () => {
+      let d;
+      try { d = await api("/api/signals"); } catch (err) { $("#b-msg").textContent = err.message; return; }
+      const sel = $("#b-stock");
+      sel.innerHTML = d.stocks.length
+        ? d.stocks.map((s) => `<option value="${s.market}/${esc(s.ticker)}">${esc(s.name)} (${esc(s.ticker)})</option>`).join("")
+        : `<option value="">관심종목을 먼저 추가하세요</option>`;
+      $("#b-type").innerHTML = Object.entries(d.types).map(([k, t]) => `<option value="${k}">${esc(t.label)}</option>`).join("");
+      const syncType = () => {
+        const t = d.types[$("#b-type").value];
+        $("#b-value").classList.toggle("hidden", !t.value);
+        $("#b-value").placeholder = t.value || "";
+        $("#b-n").classList.toggle("hidden", !t.n);
+        if (t.n) $("#b-n").placeholder = `기간 N일 (기본 ${t.n[0]})`;
+      };
+      $("#b-type").addEventListener("change", syncType);
+      let pre = null;
+      try { pre = JSON.parse(sessionStorage.getItem("btPreset") || "null"); } catch { pre = null; }
+      sessionStorage.removeItem("btPreset");
+      if (pre) {
+        sel.value = pre.stock; $("#b-type").value = pre.type;
+        if (pre.value != null) $("#b-value").value = pre.value;
+        if (pre.n != null) $("#b-n").value = pre.n;
+      } else { $("#b-type").value = "rsi_below"; $("#b-value").value = 30; }
+      syncType();
+      const loadList = async () => {
+        try {
+          const l = await api("/api/backtests");
+          $("#bt-list").innerHTML = l.reports.length ? l.reports.map((r) => `
+            <a class="item" href="#" data-id="${esc(r.id)}"><div class="row small"><div><b>${esc(r.name)}</b> ${esc(r.rule_text)}
+              <div class="muted">${r.created_at.slice(0, 16).replace("T", " ")} · 거래 ${r.trades ?? 0}건</div></div>
+              <span class="${dirClass(r.total_return_pct)} nowrap">${fmtPct(r.total_return_pct)}</span></div></a>`).join("")
+            : `<p class="muted small">아직 없어요.</p>`;
+        } catch (err) { $("#bt-list").innerHTML = `<p class="error small">${esc(err.message)}</p>`; }
+      };
+      $("#bt-list").addEventListener("click", async (e) => {
+        const a = e.target.closest("a[data-id]");
+        if (!a) return;
+        e.preventDefault();
+        try { renderBacktest(await api(`/api/backtests/${encodeURIComponent(a.dataset.id)}`)); } catch (err) { alertInline(err.message); }
+      });
+      $("#bt-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("#b-msg").textContent = "";
+        const [market, ticker] = sel.value.split("/");
+        if (!ticker) { $("#b-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        const num = (el) => (el.classList.contains("hidden") || el.value === "" ? null : Number(el.value));
+        $("#b-btn").disabled = true; $("#b-btn").textContent = "계산 중… (처음엔 과거 데이터를 받느라 조금 걸려요)";
+        try {
+          const r = await api("/api/backtest", { method: "POST", body: JSON.stringify({
+            ticker, market, type: $("#b-type").value, value: num($("#b-value")), n: num($("#b-n")),
+            stop_pct: Number($("#b-stop").value), target_pct: Number($("#b-target").value),
+            max_days: Number($("#b-days").value), years: Number($("#b-years").value), slippage_pct: Number($("#b-slip").value || 0) }) });
+          renderBacktest(r);
+          loadList();
+        } catch (err) { $("#b-msg").textContent = err.message; }
+        finally { $("#b-btn").disabled = false; $("#b-btn").textContent = "백테스트 실행"; }
+      });
+      loadList();
     },
   },
   orders: {
@@ -569,6 +665,7 @@ function ruleRow(r, withName = true) {
       <div class="muted small">${esc(r.detail || "")}${r.bar_date ? ` · ${mdate(r.bar_date)} 봉` : ""}${src}</div>
       ${withName ? `<div class="rule-actions">
         <button class="secondary small-btn" data-act="toggle" data-id="${r.id}" data-on="${r.enabled ? 1 : 0}">${r.enabled ? "끄기" : "켜기"}</button>
+        <button class="secondary small-btn" data-act="bt" data-id="${r.id}">백테스트</button>
         <button class="secondary small-btn danger" data-act="del" data-id="${r.id}">삭제</button></div>` : ""}
     </div>`;
 }
@@ -695,6 +792,80 @@ function renderWatchlist(d) {
   }).join("");
 }
 
+// ---- 백테스트 결과 ----
+function num2(v, d = 2) { return v == null ? "-" : Number(v).toFixed(d); }
+function pctCell(v) { return v == null ? "-" : `<span class="${dirClass(v)}">${fmtPct(v)}</span>`; }
+function curveSvg(curve) {
+  if (curve.length < 2) return "";
+  const W = 320, H = 150, P = 4;
+  const vals = curve.flatMap((c) => [c.strategy, c.buy_hold]).filter((v) => v != null);
+  const min = Math.min(...vals), max = Math.max(...vals), span = max - min || 1;
+  const line = (key) => curve.filter((c) => c[key] != null).map((c, i, arr) =>
+    `${(P + (curve.indexOf(c) / (curve.length - 1)) * (W - 2 * P)).toFixed(1)},${(H - P - ((c[key] - min) / span) * (H - 2 * P)).toFixed(1)}`).join(" ");
+  const y1 = (H - P - ((1 - min) / span) * (H - 2 * P)).toFixed(1);
+  return `
+    <svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="자산 변화 그래프">
+      <line x1="0" x2="${W}" y1="${y1}" y2="${y1}" stroke="var(--line)" stroke-dasharray="4 4"/>
+      <polyline points="${line("buy_hold")}" fill="none" stroke="var(--muted)" stroke-width="1.5"/>
+      <polyline points="${line("strategy")}" fill="none" stroke="var(--accent)" stroke-width="2"/>
+    </svg>
+    <div class="row small muted"><span><b style="color:var(--accent)">━</b> 조건대로 매매 · <b>━</b> 그냥 보유</span>
+      <span>${mdate(curve[0].date)} ~ ${mdate(curve[curve.length - 1].date)}</span></div>`;
+}
+function renderBacktest(r) {
+  const m = r.metrics, cols = [["full", "전체"], ["in_sample", "앞 70%"], ["out_sample", "뒤 30%"], ["buy_hold", "그냥 보유"]];
+  const rowsDef = [
+    ["기간", (x) => x.start ? `${x.start.slice(2, 7).replace("-", ".")}~<br>${x.end.slice(2, 7).replace("-", ".")}` : "-"],
+    ["거래 수", (x) => x.trades ?? "-"],
+    ["총수익", (x) => pctCell(x.total_return_pct)],
+    ["연평균", (x) => pctCell(x.cagr_pct)],
+    ["최대 낙폭", (x) => pctCell(x.mdd_pct)],
+    ["샤프", (x) => num2(x.sharpe)],
+    ["승률", (x) => x.win_rate_pct == null ? "-" : `${x.win_rate_pct.toFixed(0)}%`],
+    ["평균 이익/손실", (x) => x.avg_win_pct == null && x.avg_loss_pct == null ? "-" : `${fmtPct(x.avg_win_pct)}<br>${fmtPct(x.avg_loss_pct)}`],
+    ["손익비", (x) => num2(x.payoff)],
+    ["평균 보유일", (x) => num2(x.avg_days, 1)],
+    ["보유한 날 비율", (x) => x.exposure_pct == null ? "-" : `${x.exposure_pct.toFixed(0)}%`],
+  ];
+  const p = r.params, v = r.verdict;
+  const gridRows = [...new Set(r.grid.map((g) => g.stop_pct))].map((sp) => `<tr><th>손절 ${sp}%</th>${
+    r.grid.filter((g) => g.stop_pct === sp).map((g) => `<td>${pctCell(g.total_return_pct)}<div class="muted">${g.trades}건</div></td>`).join("")}</tr>`).join("");
+  const targets = [...new Set(r.grid.map((g) => g.target_pct))];
+  $("#bt-result").innerHTML = `
+    <div class="card">
+      <h2>${esc(r.name)} <span class="muted small">${esc(r.ticker)}</span></h2>
+      <div>${esc(r.rule_text)} → 다음 날 시가 진입, 손절 ${p.stop_pct}% · 목표 ${p.target_pct}% · 최대 ${p.max_days}일</div>
+      <div class="${v.level === "ok" ? "preview" : "warnbox"}"><b>${esc(v.title)}</b>
+        <ul class="small">${v.reasons.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+      ${curveSvg(r.curve)}
+      <div class="tablewrap"><table class="bt">
+        <thead><tr><th></th>${cols.map(([, n]) => `<th>${n}</th>`).join("")}</tr></thead>
+        <tbody>${rowsDef.map(([label, f]) => `<tr><th>${label}</th>${cols.map(([k]) => `<td>${f(m[k] || {})}</td>`).join("")}</tr>`).join("")}</tbody>
+      </table></div>
+      <p class="muted small">앞 70%는 조건을 정할 때 본 구간, 뒤 30%는 처음 보는 구간이라고 생각하면 돼요. 뒤 30%에서도 비슷해야 믿을 만해요.</p>
+    </div>
+    <div class="card"><h2>주변 값 점검 (총수익)</h2>
+      <div class="tablewrap"><table class="bt"><thead><tr><th></th>${targets.map((t) => `<th>목표 ${t}%</th>`).join("")}</tr></thead>
+      <tbody>${gridRows}</tbody></table></div>
+      <p class="muted small">손절·목표를 조금 바꿔도 결과가 비슷해야 우연이 아닐 가능성이 커요.</p></div>
+    <div class="card"><h2>거래 목록 <span class="muted small">최근 ${Math.min(30, r.trades.length)} / ${r.trades.length}건</span></h2>
+      ${r.trades.length ? r.trades.slice(-30).reverse().map((t) => `
+        <div class="row small"><div>${t.entry_date.slice(2)} → ${t.exit_date.slice(2)} <span class="muted">(${t.days}일, ${esc(t.reason)})</span>
+          <div class="muted">${fmtPrice(t.entry, r.currency)} → ${fmtPrice(t.exit, r.currency)}</div></div>
+          <span class="${dirClass(t.return_pct)} nowrap">${fmtPct(t.return_pct)}</span></div>`).join("")
+        : `<p class="muted small">이 기간에 조건이 새로 충족된 적이 없어 거래가 없어요.</p>`}
+    </div>
+    <div class="card"><h2>데이터·가정</h2>
+      <div class="row small"><span>출처</span><span>${esc(r.data.source)}</span></div>
+      <div class="row small"><span>데이터 기간</span><span>${r.data.first} ~ ${r.data.last} (${r.data.bars}일)</span></div>
+      <div class="row small"><span>받은 시각</span><span>${r.data.fetched_at.slice(0, 16).replace("T", " ")}</span></div>
+      <div class="row small"><span>수수료 · 매도세 · 슬리피지</span><span>${p.fee_pct}% · ${p.sell_tax_pct}% · ${p.slippage_pct}%</span></div>
+      <ul class="small muted">${r.limits.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      <p class="small muted">${esc(r.disclaimer)}</p>
+    </div>`;
+  $("#bt-result").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 // ---- 종목 상세 ----
 function chartSvg(bars, cur) {
   if (bars.length < 2) return `<p class="muted">차트를 그릴 데이터가 부족해요.</p>`;
@@ -777,7 +948,7 @@ function route() {
   $("#title").textContent = tab.title;
   $("#view").innerHTML = tab.render();
   document.querySelectorAll(".tabbar a").forEach((a) =>
-    a.classList.toggle("active", a.dataset.tab === (TABS[key] ? key : "watchlist")));
+    a.classList.toggle("active", a.dataset.tab === (TABS[key] ? (tab.nav || key) : "watchlist")));
   if (tab.after) tab.after();
 }
 window.addEventListener("hashchange", () => {

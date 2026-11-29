@@ -46,7 +46,8 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
 def start_server(tmp: Path, pin: str) -> None:
     settings = Settings(app_pin=pin, host="127.0.0.1", port=PORT, data_dir=tmp / "app")
     app = create_app(settings, extensions=[lambda a: register(
-        a, cache_dir=tmp / "cache", journal_dir=tmp / "journal" / "signals", orders_dir=tmp / "journal" / "orders")])
+        a, cache_dir=tmp / "cache", journal_dir=tmp / "journal" / "signals", orders_dir=tmp / "journal" / "orders",
+        reports_dir=tmp / "reports")])
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=PORT, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     for _ in range(50):
@@ -199,6 +200,21 @@ def run(s: requests.Session, pin: str) -> None:
     check("PIN 없이 해제 못 함", s.post(f"{BASE}/api/kill-switch", json={"on": False, "pin": ""}).status_code == 400)
     check("PIN으로 해제", s.post(f"{BASE}/api/kill-switch", json={"on": False, "pin": pin}).ok)
 
+    # ---- 조건 백테스트 (실제 과거 데이터) ----
+    for t, m in [("005930", "KR"), ("AAPL", "US")]:
+        r = s.post(f"{BASE}/api/backtest", json={"ticker": t, "market": m, "type": "rsi_below", "value": 35,
+                                                 "stop_pct": 5, "target_pct": 10, "max_days": 20, "years": 5})
+        if not check(f"백테스트 {m}:{t} 5년", r.ok, r.text[:200] if not r.ok else ""):
+            continue
+        bt_ = r.json()
+        f, bh = bt_["metrics"]["full"], bt_["metrics"]["buy_hold"]
+        check(f"백테스트 데이터 길이 {m}:{t}", bt_["data"]["bars"] > 1000,
+              f"{bt_['data']['first']}~{bt_['data']['last']} {bt_['data']['bars']}일, 출처 {bt_['data']['source']}")
+        check(f"백테스트 결과 {m}:{t}", f.get("trades") is not None and bh.get("total_return_pct") is not None,
+              f"거래 {f.get('trades')}건, 총수익 {f.get('total_return_pct') or 0:+.1f}%, MDD {f.get('mdd_pct') or 0:.1f}%, "
+              f"그냥 보유 {bh['total_return_pct']:+.1f}%, 판단: {bt_['verdict']['title']}")
+    check("백테스트 리포트 목록", len(j(s.get(f"{BASE}/api/backtests"))["reports"]) == 2)
+
     # ---- 내보내기·백업·알림 ----
     for kind, min_rows in [("signals", 2), ("orders", 4), ("requests", 1)]:
         r = s.get(f"{BASE}/api/export/{kind}.csv")
@@ -227,7 +243,7 @@ def screenshots(pin: str) -> None:
         page.fill("input[type=password]", pin)
         page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
-        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings"], 1):
+        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest"], 1):
             page.goto(f"{BASE}/#{tab}")
             page.wait_for_timeout(2500)
             page.screenshot(path=str(OUT / f"{i}_{tab.replace('/', '_')}.png"), full_page=True)
