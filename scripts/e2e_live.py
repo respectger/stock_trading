@@ -318,12 +318,13 @@ def run(s: requests.Session, pin: str) -> None:
             import re as re_
             import requests as rq
             for u_ in (f"https://m.stock.naver.com/api/stock/{t_}/integration", f"https://m.stock.naver.com/api/stock/{t_}/basic",
-                       f"https://finance.naver.com/item/main.naver?code={t_}"):
+                       "https://m.stock.naver.com/api/stocks/industry/278?page=1&pageSize=1",
+                       "https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no=278"):
                 try:
                     rr = rq.get(u_, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
                     txt = rr.content.decode("utf-8", errors="replace")
-                    hits = sorted(set(re_.findall(r'.{0,40}(?:ndustry|pjong|ector|업종).{0,60}', txt)))[:6]
-                    dbg += f" · {u_.split('/')[-1][:20]} HTTP {rr.status_code} {hits}"
+                    hits = sorted(set(re_.findall(r'.{0,40}(?:ndustry|pjong|ector|업종|groupInfo|<title>).{0,60}', txt)))[:6]
+                    dbg += f" · {u_.split('/')[-1][:30]} HTTP {rr.status_code} {hits}"
                 except Exception as exc:
                     dbg += f" · {u_} 실패 {type(exc).__name__}"
         check(f"섹터 분류 {m_}:{t_}", bool(sec.get("sector")), f"{sec.get('sector')} ({sec.get('source')}){dbg}")

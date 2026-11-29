@@ -86,3 +86,20 @@ def test_api_sector_and_strength_and_risk(tmp_path, monkeypatch):
     r = c.post("/api/risk/size", json={"ticker": "005930", "market": "KR", "stop": 100, "target": 200}).json()
     assert r["sector"].startswith("반도체") and any(x["name"] == "섹터 비중" for x in r["checks"])
     assert c.put("/api/sectors/KR/123456", json={"sector": "x"}).status_code == 404
+
+
+def test_naver_industry_code_fallback(monkeypatch):
+    from domains.stock import prices as pr
+    assert pr._find_key({"a": [{"industryCode": 278}]}, "industrycode") == "278"
+    monkeypatch.setattr(pr, "_naver_industry_name", lambda code: None)
+
+    class R:
+        ok = True
+
+        def json(self):
+            return {"industryCode": "278", "industryCompareInfo": [{"itemCode": "000660"}]}
+
+    import requests
+    monkeypatch.setattr(requests, "get", lambda *a, **k: R())
+    r = pr._naver_sector("005930")
+    assert r["sector"] == "네이버 업종 278" and r["industry_code"] == "278"   # 이름 없으면 번호로 묶음

@@ -79,20 +79,78 @@ def _find_sector(obj, depth: int = 0) -> str | None:
     return None
 
 
+def _find_key(obj, key: str, depth: int = 0):
+    """JSON 안에서 key(소문자 비교)의 첫 문자열/숫자 값을 찾는다."""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() == key and isinstance(v, (str, int)) and str(v).strip():
+                return str(v).strip()
+        for v in obj.values():
+            hit = _find_key(v, key, depth + 1)
+            if hit:
+                return hit
+    elif isinstance(obj, list):
+        for v in obj[:50]:
+            hit = _find_key(v, key, depth + 1)
+            if hit:
+                return hit
+    return None
+
+
+def _naver_industry_name(code: str) -> str | None:
+    """네이버 업종 번호 → 업종 이름 (모바일 업종 API, 안 되면 업종 페이지 제목)."""
+    import re
+    import requests
+    h = {"User-Agent": "Mozilla/5.0"}
+    try:
+        r = requests.get(f"https://m.stock.naver.com/api/stocks/industry/{code}", params={"page": 1, "pageSize": 1},
+                         timeout=8, headers=h)
+        if r.ok:
+            body = r.json()
+            g = body.get("groupInfo") if isinstance(body, dict) else None
+            name = (g or {}).get("name") if isinstance(g, dict) else None
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    except Exception:
+        pass
+    try:
+        r = requests.get("https://finance.naver.com/sise/sise_group_detail.naver",
+                         params={"type": "upjong", "no": code}, timeout=8, headers=h)
+        if r.ok:
+            raw = r.content
+            html = raw.decode("euc-kr", errors="replace") if b"euc-kr" in raw[:2000].lower() else raw.decode("utf-8", errors="replace")
+            m = re.search(r"<title>\s*([^<:|]+?)\s*[:|]", html)
+            if m and "네이버" not in m.group(1):
+                return m.group(1).strip()
+    except Exception:
+        pass
+    return None
+
+
 def _naver_sector(ticker: str) -> dict | None:
     """네이버 증권 업종 (모바일 종목 API → 종목 페이지 순서로 시도)."""
     import re
     import requests
     h = {"User-Agent": "Mozilla/5.0"}
+    code = None
     for path in ("integration", "basic"):
         try:
             r = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/{path}", timeout=8, headers=h)
             if r.ok:
-                hit = _find_sector(r.json())
+                body = r.json()
+                hit = _find_sector(body)
                 if hit:
                     return {"sector": hit, "industry": None, "source": "네이버 증권 업종"}
+                code = code or _find_key(body, "industrycode")
         except Exception:
             pass
+    if code:
+        name = _naver_industry_name(str(code))
+        # 이름을 못 찾아도 업종 번호 자체는 네이버가 준 값이라 같은 업종 묶기에는 쓸 수 있다
+        return {"sector": name or f"네이버 업종 {code}", "industry": None, "industry_code": str(code),
+                "source": "네이버 증권 업종"}
     r = requests.get("https://finance.naver.com/item/main.naver", params={"code": ticker}, timeout=8, headers=h)
     r.raise_for_status()
     html = r.content.decode("utf-8", errors="replace")
