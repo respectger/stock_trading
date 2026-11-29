@@ -48,6 +48,119 @@ def _clean(v) -> float | None:
     return None if math.isnan(f) or math.isinf(f) else f
 
 
+def _text(v) -> str | None:
+    """표의 글자 값. 비었거나 NaN이면 None (pandas NaN이 'nan' 글자로 새지 않게)."""
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return None
+    t = str(v).strip()
+    return None if t.lower() in ("", "nan", "none", "-") else t
+
+
+_SECTOR_KEY = ("industryname", "industrycodename", "upjongname", "sectorname", "wicsname", "industrytypename")
+
+
+def _find_sector(obj, depth: int = 0) -> str | None:
+    """JSON 안에서 업종 이름 키를 찾는다 (응답 모양이 조금 바뀌어도 견디게)."""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and k.lower() in _SECTOR_KEY and v.strip():
+                return v.strip()
+        for v in obj.values():
+            hit = _find_sector(v, depth + 1)
+            if hit:
+                return hit
+    elif isinstance(obj, list):
+        for v in obj[:50]:
+            hit = _find_sector(v, depth + 1)
+            if hit:
+                return hit
+    return None
+
+
+def _find_key(obj, key: str, depth: int = 0):
+    """JSON 안에서 key(소문자 비교)의 첫 문자열/숫자 값을 찾는다."""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() == key and isinstance(v, (str, int)) and str(v).strip():
+                return str(v).strip()
+        for v in obj.values():
+            hit = _find_key(v, key, depth + 1)
+            if hit:
+                return hit
+    elif isinstance(obj, list):
+        for v in obj[:50]:
+            hit = _find_key(v, key, depth + 1)
+            if hit:
+                return hit
+    return None
+
+
+def _naver_industry_name(code: str) -> str | None:
+    """네이버 업종 번호 → 업종 이름 (모바일 업종 API, 안 되면 업종 페이지 제목)."""
+    import re
+    import requests
+    h = {"User-Agent": "Mozilla/5.0"}
+    try:
+        r = requests.get(f"https://m.stock.naver.com/api/stocks/industry/{code}", params={"page": 1, "pageSize": 1},
+                         timeout=8, headers=h)
+        if r.ok:
+            body = r.json()
+            g = body.get("groupInfo") if isinstance(body, dict) else None
+            name = (g or {}).get("name") if isinstance(g, dict) else None
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    except Exception:
+        pass
+    try:
+        r = requests.get("https://finance.naver.com/sise/sise_group_detail.naver",
+                         params={"type": "upjong", "no": code}, timeout=8, headers=h)
+        if r.ok:
+            raw = r.content
+            html = raw.decode("euc-kr", errors="replace") if b"euc-kr" in raw[:2000].lower() else raw.decode("utf-8", errors="replace")
+            m = re.search(r"<title>\s*([^<:|]+?)\s*[:|]", html)
+            if m and "네이버" not in m.group(1):
+                return m.group(1).strip()
+    except Exception:
+        pass
+    return None
+
+
+def _naver_sector(ticker: str) -> dict | None:
+    """네이버 증권 업종 (모바일 종목 API → 종목 페이지 순서로 시도)."""
+    import re
+    import requests
+    h = {"User-Agent": "Mozilla/5.0"}
+    code = None
+    for path in ("integration", "basic"):
+        try:
+            r = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/{path}", timeout=8, headers=h)
+            if r.ok:
+                body = r.json()
+                hit = _find_sector(body)
+                if hit:
+                    return {"sector": hit, "industry": None, "source": "네이버 증권 업종"}
+                code = code or _find_key(body, "industrycode")
+        except Exception:
+            pass
+    if code:
+        name = _naver_industry_name(str(code))
+        # 이름을 못 찾아도 업종 번호 자체는 네이버가 준 값이라 같은 업종 묶기에는 쓸 수 있다
+        return {"sector": name or f"네이버 업종 {code}", "industry": None, "industry_code": str(code),
+                "source": "네이버 증권 업종"}
+    r = requests.get("https://finance.naver.com/item/main.naver", params={"code": ticker}, timeout=8, headers=h)
+    r.raise_for_status()
+    html = r.content.decode("utf-8", errors="replace")
+    m = re.search(r"type=upjong&(?:amp;)?no=(\d+)[^>]*>\s*([^<]+?)\s*<", html)
+    if m:
+        return {"sector": m.group(2).strip(), "industry": None, "source": "네이버 증권 업종"}
+    m = re.search(r'"(?:industryName|upjongName|industryCodeName)"\s*:\s*"([^"]+)"', html)
+    return {"sector": m.group(1), "industry": None, "source": "네이버 증권 업종"} if m else None
+
+
 def _frame_to_bars(df) -> list[Bar]:
     bars: list[Bar] = []
     if df is None or len(df) == 0:
@@ -146,6 +259,57 @@ class PublicProvider:
             out = {**out, "date": today, "fetched_at": datetime.now(KST).isoformat(timespec="seconds")}
             self.cache.write(key, out)
             return out
+
+    def sectors(self, market: str) -> dict:
+        """종목별 섹터 표 (하루 한 번 캐시). 국내 KRX 업종, 미국 S&P 500 GICS."""
+        with self._listing_lock:
+            today = datetime.now(KST).date().isoformat()
+            key = f"sectors_{market}"
+            cached = self.cache.read(key, None)
+            if cached and cached.get("date") == today:
+                return cached["table"]
+            import FinanceDataReader as fdr
+            try:
+                if market == "KR":
+                    df = fdr.StockListing("KRX-DESC")
+                    table = {str(r["Code"]): {"sector": _text(r.get("Sector")), "industry": _text(r.get("Industry"))}
+                             for _, r in df.iterrows()}
+                else:
+                    df = fdr.StockListing("S&P500")
+                    fix = {"BRKB": "BRK-B", "BFB": "BF-B"}
+                    table = {fix.get(str(r["Symbol"]), str(r["Symbol"]).replace(".", "-")):
+                             {"sector": _text(r.get("Sector")), "industry": _text(r.get("Industry"))}
+                             for _, r in df.iterrows()}
+            except Exception:
+                if cached:
+                    return cached["table"]
+                raise
+            self.cache.write(key, {"date": today, "table": table})
+            return table
+
+    def flows(self, ticker: str, market: str) -> list[dict]:
+        """국내 종목 투자자별 일별 순매수 원본 행 (네이버 증권 모바일). 미국은 빈 목록."""
+        if market != "KR":
+            return []
+        import requests
+        r = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/trend", params={"pageSize": 30}, timeout=8,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, dict):     # 응답 모양이 바뀌어도 목록을 찾아 본다
+            data = next((v for v in data.values() if isinstance(v, list)), [])
+        return data if isinstance(data, list) else []
+
+    @staticmethod
+    def sector_one(ticker: str, market: str) -> dict | None:
+        """한 종목 섹터. 국내: 네이버 금융 종목 페이지의 업종, 미국: yfinance 종목 정보."""
+        if market == "KR":
+            return _naver_sector(ticker)
+        import yfinance as yf
+        info = yf.Ticker(ticker).get_info() or {}
+        if not info.get("sector"):
+            return None
+        return {"sector": info.get("sector"), "industry": info.get("industry"), "source": "yfinance 종목 정보"}
 
     @staticmethod
     def _kr_universe() -> dict:

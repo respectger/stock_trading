@@ -21,6 +21,8 @@ from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
 from domains.stock import finder
+from domains.stock import flows as flows_mod
+from domains.stock.sector import SOURCES as SECTOR_SOURCES, SectorService
 from domains.stock import card as card_mod
 from domains.stock import indicators as ind
 from domains.stock import screener as scr
@@ -52,6 +54,10 @@ class RuleBody(BaseModel):
     note: str = Field(default="", max_length=60)
     conds: list[dict] | None = Field(default=None, max_length=4)   # 묶음: 모두 맞아야 충족
     style: str = Field(default="swing", pattern="^(swing|short)$")
+
+
+class SectorBody(BaseModel):
+    sector: str = Field("", max_length=30)
 
 
 class RulePatch(BaseModel):
@@ -190,6 +196,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     prices = PriceService(provider or PublicProvider(cache), cache,
                           ttl_seconds=lambda: refresh_minutes() * 60)
     app.state.prices = prices
+    sectors = SectorService(store, prices.provider)
+    app.state.sectors = sectors
     # 토스 조회 연결: 실제 사용(provider 없음)일 때만 .env 키로 켠다. 키가 없으면 꺼진 채 공개 시세만.
     if toss_factory is None and provider is None:
         from domains.stock.toss_client import TossReadClient
@@ -312,7 +320,62 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 except Exception as exc:
                     cards[style] = {"ok": False, "decision": "확인 불가", "reasons": [str(getattr(exc, "detail", exc))[:160]]}
         return {**view(it, res), "bars": bars[-120:], "session": mk.session_status(it["market"]),
-                "rules": rules, "ma20": ma[20], "ma60": ma[60], "cards": cards}
+                "rules": rules, "ma20": ma[20], "ma60": ma[60], "cards": cards,
+                "sector": sectors.get(it["ticker"], it["market"]), "strength": strength(it["market"], bars),
+                "flows": flows_for(it["ticker"], it["market"])}
+
+    def flows_for(ticker: str, market: str) -> dict:
+        """외국인·기관 순매수 (국내만). 1시간 캐시. 실패하면 이전 값 또는 '확인 불가'."""
+        if market != "KR":
+            return {"ok": False, "text": "해당 없음 (미국 종목은 공개 수급 출처가 없어요)", "source": None}
+        fn = getattr(prices.provider, "flows", None)
+        if fn is None:
+            return {"ok": False, "text": "수급 확인 불가 (제공자 미지원)", "source": None}
+        key = f"flows_{market}_{ticker}"
+        cached = cache.read(key, None)
+        now = time.time()
+        if cached and now - cached["ts"] < 3600:
+            return cached["out"]
+        try:
+            days = flows_mod.parse(fn(ticker, market))
+            summ = flows_mod.summarize(days)
+            if not summ:
+                raise ValueError("받은 수급 데이터에서 외국인·기관 값을 찾지 못했어요")
+            out = {"ok": True, "summary": summ, "text": flows_mod.describe(summ), "source": flows_mod.SOURCE,
+                   "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+        except Exception as exc:
+            msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
+            if cached:
+                return {**cached["out"], "stale": True, "error": msg}
+            return {"ok": False, "text": f"수급 확인 불가 ({msg})", "source": flows_mod.SOURCE}
+        cache.write(key, {"ts": now, "out": out})
+        return out
+
+    def strength(market: str, bars: list[dict]) -> dict | None:
+        """지수 대비 상대강도 (20·60일 수익률 차이, %p). 지수: 국내 코스피, 미국 S&P 500."""
+        idx_key = scr.INDEX_FOR[market]
+        try:
+            ib, ires = prices.public_bars(idx_key, "IDX")
+        except Exception:
+            return None
+        if not bars or not ib:
+            return None
+        ic = [b["close"] for b in ib if b["date"] <= bars[-1]["date"]]
+        cl = [b["close"] for b in bars]
+        out = {"index": INDEXES[idx_key][0], "index_source": ires.get("source"), "bar_date": bars[-1]["date"]}
+        for n in (20, 60):
+            if len(cl) > n and len(ic) > n:
+                me, ix = (cl[-1] / cl[-1 - n] - 1) * 100, (ic[-1] / ic[-1 - n] - 1) * 100
+                out[f"ret{n}"], out[f"idx{n}"], out[f"rs{n}"] = me, ix, me - ix
+        return out
+
+    @router.put("/sectors/{market}/{ticker}")
+    def set_sector(market: str, ticker: str, body: SectorBody):
+        """섹터 직접 지정 (빈 값이면 지정 해제 → 자동 분류로)."""
+        t, m = ticker.upper(), market.upper()
+        if find(load(), t, m) is None:
+            raise HTTPException(404, "관심종목에 없어요.")
+        return {"sector": sectors.set_override(t, m, body.sector)}
 
     # ---- 조건 신호 (2단계) ----
     @router.get("/signals")
@@ -410,11 +473,21 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             raise HTTPException(400, f"현재가를 못 가져온 보유 종목이 있어 계산할 수 없어요: {', '.join(snap['unpriced'])}")
         row = next((r for r in snap["rows"] if (r["ticker"], r["market"]) == (ticker, market)), None)
         today = datetime.now(mk.KST).date().isoformat()
+        my_sector = sectors.name(ticker, market)
+        sec_krw, unknown = 0.0, 0
+        if my_sector:
+            for r_ in snap["rows"]:
+                s_ = sectors.name(r_["ticker"], r_["market"])
+                if s_ is None:
+                    unknown += 1
+                elif s_ == my_sector:
+                    sec_krw += r_["mv_krw"] or 0.0
         acc = risk.Account(
             equity_krw=snap["equity_krw"], cash_krw=snap["cash_krw"],
             position_krw=row["mv_krw"] if row else 0.0, holdings=len(snap["rows"]), holds_this=row is not None,
             realized_today_krw=sum(v for at, v in led["realized_events"] if at[:10] == today),
-            realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]))
+            realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]),
+            sector=my_sector, sector_krw=sec_krw, sector_unknown=unknown)
         if market == "KR":
             buy_c, sell_c = st["fee_pct_kr"], st["fee_pct_kr"] + st["tax_pct_kr_sell"]
         else:
@@ -1205,6 +1278,9 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             got = list(pool.map(one, scan))
         picks = {"swing": [], "short": []}
         no_feat, thin = 0, 0
+        sec_known = sectors.known(m)
+        sec_of = lambda t: sec_known.get(t)  # noqa: E731
+        groups: dict[str, list[float]] = {}
         for r, f, cb, res in got:
             if f is None:
                 no_feat += 1
@@ -1212,6 +1288,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             if f["amount20"] < min_amount:        # 하루만 많았던 종목 제외: 20일 평균으로 다시 확인
                 thin += 1
                 continue
+            if f["rs_pct"] is not None and sec_of(r["ticker"]):
+                groups.setdefault(sec_of(r["ticker"]), []).append(f["rs_pct"])
             for style in picks:
                 ok, score, why = scr.match(f, style)
                 if ok:
@@ -1223,6 +1301,11 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 cd = make_card(r["ticker"], m, cb, style, 1, res)
                 c = scr.card(r, f, style, why, cd)
                 c["in_watchlist"] = (r["ticker"], m) in watched
+                c["sector"] = sec_of(r["ticker"]) or sectors.name(r["ticker"], m)   # 후보만 한 종목씩 조회
+                if m == "KR":
+                    fl = flows_for(r["ticker"], m)
+                    c["flows"] = {"ok": fl["ok"], "text": fl["text"],
+                                  "both_buying": (fl.get("summary") or {}).get("both_buying")}
                 c["score"] = score
                 cands.append(c)
         now = now_fn().astimezone(mk.KST)
@@ -1234,6 +1317,10 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                "index": {"ticker": scr.INDEX_FOR[m], "source": idx_res.get("source"), "ok": bool(idx_bars)},
                "bars_source": SOURCES[m], "candidates": cands,
                "counts": {s: len(v) for s, v in picks.items()},
+               "sectors": sorted(({"sector": k, "count": len(v), "avg_rs_pct": sum(v) / len(v)}
+                                  for k, v in groups.items() if len(v) >= 2),
+                                 key=lambda x: -x["avg_rs_pct"])[:8],
+               "sector_source": SECTOR_SOURCES[m] if sec_known else "확인 불가 (섹터 목록을 못 받았어요)",
                "notes": [
                    "필터는 가설이에요. 후보는 추천이 아니며, 확신도는 백테스트 전이라 '낮음'이에요.",
                    "관심종목에 추가한 뒤 자동매매 화면의 '게이트 통과 전략 찾기'로 먼저 검증하세요.",

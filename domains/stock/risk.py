@@ -4,7 +4,8 @@
 - 1회 매매 최대 손실(계좌의 1%)로 수량을 역산하고
 - R:R(최소 1.5), 종목 비중(10%), 보유 종목 수(8), 현금 최소(20%),
   일일(2%)·월간(6%) 손실 한도를 점검한다.
-섹터 비중(30%)은 섹터 데이터 출처가 아직 없어 '확인 불가'로 표시한다 (추정하지 않음).
+섹터 비중(30%)은 섹터를 아는 종목만 계산한다 (sector.py: KRX 업종·S&P 500 GICS·사용자 지정).
+모르면 '확인 불가'로 표시하고 추정하지 않는다.
 매수(롱)만 다룬다. 공매도·레버리지는 다루지 않는다.
 """
 from __future__ import annotations
@@ -33,6 +34,9 @@ class Account:
     holds_this: bool             # 이 종목을 이미 보유 중인지
     realized_today_krw: float    # 오늘 실현손익
     realized_month_krw: float    # 이번 달 실현손익
+    sector: str | None = None    # 이 종목 섹터 (모르면 None → 섹터 한도 '확인 불가')
+    sector_krw: float = 0.0      # 같은 섹터 보유 평가액 (이 종목 포함)
+    sector_unknown: int = 0      # 섹터를 모르는 보유 종목 수 (같은 섹터일 수 있어 경고)
 
 
 def size(acc: Account, entry: float, stop: float, target: float, fx: float = 1.0,
@@ -63,14 +67,22 @@ def size(acc: Account, entry: float, stop: float, target: float, fx: float = 1.0
         return q
 
     max_loss = eq * LIMITS["risk_per_trade_pct"] / 100
-    q_risk = cap("1회 최대 손실", "계좌의 1%", max_loss / loss_per_share,
+    cap("1회 최대 손실", "계좌의 1%", max_loss / loss_per_share,
                  f"허용 손실 {max_loss:,.0f}원 ÷ 1주당 손실 {loss_per_share:,.0f}원")
     room_pos = eq * LIMITS["position_pct"] / 100 - acc.position_krw
-    q_pos = cap("종목 비중", "10%", room_pos / cost_per_share,
+    cap("종목 비중", "10%", room_pos / cost_per_share,
                 f"한도 {eq * LIMITS['position_pct'] / 100:,.0f}원 - 보유 {acc.position_krw:,.0f}원")
     room_cash = acc.cash_krw - eq * LIMITS["cash_min_pct"] / 100
-    q_cash = cap("현금 최소 비중", "20% 남기기", room_cash / cost_per_share,
+    cap("현금 최소 비중", "20% 남기기", room_cash / cost_per_share,
                  f"현금 {acc.cash_krw:,.0f}원 - 최소 {eq * LIMITS['cash_min_pct'] / 100:,.0f}원")
+    if acc.sector:
+        room_sec = eq * LIMITS["sector_pct"] / 100 - acc.sector_krw
+        cap("섹터 비중", "30%", room_sec / cost_per_share,
+            f"'{acc.sector}' 한도 {eq * LIMITS['sector_pct'] / 100:,.0f}원 - 보유 {acc.sector_krw:,.0f}원")
+        sector_text = (f"{acc.sector}: 보유 {acc.sector_krw / eq * 100:.1f}% (한도 30%)"
+                       + (f" · 섹터 모르는 보유 {acc.sector_unknown}개는 계산에서 빠짐" if acc.sector_unknown else ""))
+    else:
+        sector_text = "확인 불가 (이 종목 섹터를 몰라요. 종목 화면에서 직접 지정할 수 있어요)"
     blocked: list[str] = []
     if not acc.holds_this and acc.holdings >= LIMITS["holdings"]:
         blocked.append(f"보유 종목이 이미 {acc.holdings}개라 새 종목을 더할 수 없어요 (한도 8개).")
@@ -83,7 +95,7 @@ def size(acc: Account, entry: float, stop: float, target: float, fx: float = 1.0
     if month_loss >= eq * LIMITS["monthly_loss_pct"] / 100:
         blocked.append(f"이번 달 실현 손실 {month_loss:,.0f}원이 월간 한도 6%에 도달 → 전략 점검 모드.")
 
-    qty = 0 if blocked else min(q_risk, q_pos, q_cash)
+    qty = 0 if blocked else min(c["max_qty"] for c in checks)
     binding = None if blocked or not checks else min(checks, key=lambda c: c["max_qty"])["name"]
     if not blocked and qty == 0:
         blocked.append("한도 안에서 살 수 있는 수량이 0주예요 → 한도 초과.")
@@ -100,7 +112,7 @@ def size(acc: Account, entry: float, stop: float, target: float, fx: float = 1.0
         "checks": checks,
         "daily_loss_krw": day_loss,
         "monthly_loss_krw": month_loss,
-        "sector": "확인 불가 (섹터 데이터 출처 없음)",
+        "sector": sector_text,
         "note": "과거·현재 데이터 기반 계산이며 손익을 보장하지 않음. 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있음.",
     }
 
