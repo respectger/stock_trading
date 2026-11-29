@@ -41,3 +41,26 @@ jobs:
       - run: python scripts/smoke_live.py
         env:
           PYTHONIOENCODING: utf-8
+
+  e2e-live:
+    # 실제 공개 시세로 앱 전체 흐름(관심종목→신호→모의 주문→승인 주문→내보내기)을 자동 점검하고
+    # 휴대폰 크기 화면 캡처를 남긴다. 결과는 실행 요약과 'e2e-결과' 묶음에서 볼 수 있다.
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt playwright
+      - run: python -m playwright install chromium
+      - run: python scripts/e2e_live.py
+        env:
+          PYTHONIOENCODING: utf-8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-결과
+          path: reports/e2e/
+          retention-days: 14
