@@ -54,7 +54,7 @@ class Fake:
         Fake.calls += 1
         if sid == "DCOILWTICO":
             raise ConnectionError("끊김")
-        return csv([32.0] * 25 if sid == "VIXCLS" else [4.1] * 25, sid)
+        return mc.parse_csv(csv([32.0] * 25 if sid == "VIXCLS" else [4.1] * 25, sid)), mc.SOURCE
 
 
 def test_api_macro_and_brief(tmp_path, monkeypatch):

@@ -20,6 +20,9 @@ SERIES = {
     "DCOILWTICO": ("WTI 유가", "$", 1),
 }
 
+# FRED가 안 될 때 쓰는 yfinance 대체 (같은 개념의 시장 가격). 하이일드 스프레드·금리차는 대체 없음
+YF_FALLBACK = {"DGS10": "^TNX", "VIXCLS": "^VIX", "DCOILWTICO": "CL=F", "DTWEXBGS": "DX-Y.NYB"}
+
 # 시장 환경 규칙 (가설, 인접 값에서도 크게 다르지 않게 둥근 숫자)
 VIX_CAUTION, VIX_RISK_OFF = 25.0, 30.0
 HY_RISK_OFF, HY_JUMP_20D = 5.0, 1.0
