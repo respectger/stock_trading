@@ -20,8 +20,9 @@ MAX_EVENTS = 500
 
 
 class SignalService:
-    def __init__(self, store: Store, journal: Store, prices, on_events=None):
+    def __init__(self, store: Store, journal: Store, prices, on_events=None, card_fn=None):
         self.store = store
+        self.card_fn = card_fn          # 충족된 조건에 신호 카드(손절·목표·R:R·반증)를 붙인다
         self.journal = journal
         self.prices = prices
         self.on_events = on_events      # 새 기록이 생기면 부른다 (휴대폰 알림 등)
@@ -31,8 +32,14 @@ class SignalService:
     def rules(self) -> list[dict]:
         return self.store.read("signal_rules", []) or []
 
-    def add_rule(self, ticker: str, market: str, rule_type: str, value, n, note: str = "") -> dict:
-        value, n = cond.validate(rule_type, value, n)
+    def add_rule(self, ticker: str, market: str, rule_type: str, value, n, note: str = "",
+                 conds: list[dict] | None = None, style: str = "swing") -> dict:
+        if style not in ("swing", "short"):
+            raise ValueError("스타일은 스윙 또는 단기만 돼요.")
+        if conds:
+            conds, rule_type, value, n = cond.validate_group(conds), "all", None, None
+        else:
+            value, n = cond.validate(rule_type, value, n)
         with self._lock:
             rules = self.rules()
             if len(rules) >= MAX_RULES:
@@ -40,6 +47,7 @@ class SignalService:
             rule = {
                 "id": secrets.token_hex(4), "ticker": ticker, "market": market,
                 "type": rule_type, "value": value, "n": n, "note": note.strip()[:60],
+                "conds": conds or None, "style": style,
                 "enabled": True, "created_at": _now(),
                 "last_status": None, "last_logged_bar": None,
             }
@@ -94,8 +102,14 @@ class SignalService:
                     res = {"status": "no_data", "bar_date": None,
                            "detail": f"가격을 못 가져왔어요: {(q or {}).get('error', '')}"}
                 else:
-                    res = cond.evaluate(r, self.prices.bars(r["ticker"], r["market"]), currency)
+                    bars = self.prices.bars(r["ticker"], r["market"])
+                    res = cond.evaluate(r, bars, currency)
                     res["source"], res["fetched_at"], res["stale"] = q["source"], q["fetched_at"], q["stale"]
+                    if res["status"] == "met" and self.card_fn is not None:
+                        try:
+                            res["card"] = self.card_fn(r, bars, q)
+                        except Exception as exc:     # 카드 실패가 신호 기록을 막지 않게
+                            res["card"] = {"ok": False, "decision": "확인 불가", "reasons": [str(exc)[:160]]}
                 if (res["status"] == "met" and r.get("last_status") != "met"
                         and r.get("last_logged_bar") != res["bar_date"]):
                     new_events.append(self._event(view, res))
@@ -128,7 +142,7 @@ class SignalService:
             "rule_id": view["id"], "ticker": view["ticker"], "market": view["market"],
             "name": view["name"], "rule": view["text"], "detail": res["detail"],
             "bar_date": res["bar_date"], "source": res.get("source"), "fetched_at": res.get("fetched_at"),
-            "stale": res.get("stale", False),
+            "stale": res.get("stale", False), "style": view.get("style", "swing"), "card": res.get("card"),
             "note": "사용자 조건 충족 기록이며 매수·매도 추천이 아님",
         }
 

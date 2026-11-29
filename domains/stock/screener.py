@@ -7,7 +7,7 @@
 4. 스타일 필터
    - 스윙: 종가 > 20일선 > 60일선, 60일 수익률이 지수보다 높음(상대강도), RSI 50~75 (과열 제외)
    - 단기: 거래량이 20일 평균의 2배 이상이고 하루 +2% 이상 (거래량 동반 상승)
-5. 후보마다 손절·목표·R:R·반증 조건을 붙인다. 수량은 모의 계좌 기준 risk-check 결과.
+5. 후보마다 신호 카드(card.py: ATR 손절·목표, 비용 반영 R:R, 반증 조건)를 붙인다. 수량은 모의 계좌 기준 risk-check.
 
 필터 기준은 가설이다. 백테스트 전에는 확신도를 '낮음'으로 두고, 전략 찾기(finder)로 검증하게 한다.
 완성된 봉만 쓴다: 장중이면 오늘 봉(아직 바뀌는 중)은 빼고 계산한다 (룩어헤드 방지).
@@ -112,19 +112,18 @@ def match(f: dict, style: str) -> tuple[bool, float, list[str]]:
     return ok, (f["vol_ratio"] or 0), why
 
 
-def card(row: dict, f: dict, style: str, why: list[str]) -> dict:
-    """신호 카드 초안 (5절). 진입은 다음 장에서 종가 근처, 손절·목표는 스타일 기본값."""
-    ex = EXITS[style]
-    entry = f["close"]
-    stop, target = entry * (1 - ex["stop_pct"] / 100), entry * (1 + ex["target_pct"] / 100)
-    if style == "swing":
-        falsify = f"종가가 20일선({_p(f['ma20'])}) 아래로 마감하거나 손절가에 닿으면 시나리오 폐기"
-    else:
-        falsify = "다음 거래일 종가가 이 봉의 시가 아래로 내려가거나 손절가에 닿으면 시나리오 폐기"
-    return {"ticker": row["ticker"], "market": row["market"], "name": row.get("name") or row["ticker"],
+def card(row: dict, f: dict, style: str, why: list[str], cd: dict) -> dict:
+    """후보 + 신호 카드(card.build: ATR 손절·목표, 비용 반영 R:R, 반증 조건, 크기 제안)."""
+    base = {"ticker": row["ticker"], "market": row["market"], "name": row.get("name") or row["ticker"],
             "style": style, "style_label": STYLE_LABEL[style], "why": why, "bar_date": f["date"],
-            "entry": entry, "stop": stop, "target": target, "max_days": ex["max_days"],
-            "stop_pct": ex["stop_pct"], "target_pct": ex["target_pct"], "preset": ex["preset"],
-            "falsify": falsify, "confidence": "낮음",
-            "confidence_why": "필터만 통과했고 이 종목 백테스트 전이에요. 전략 찾기로 먼저 검증하세요.",
-            "amount20": f["amount20"], "features": f}
+            "amount20": f["amount20"], "features": f, "preset": EXITS[style]["preset"]}
+    if not cd.get("ok"):
+        return {**base, "entry": f["close"], "stop": None, "target": None, "decision": cd.get("decision", "확인 불가"),
+                "falsify": None, "confidence": "낮음", "confidence_why": "카드를 만들 수 없어요.",
+                "risk": {"ok": False, "qty": 0, "rr": None, "problems": cd.get("reasons", [])}}
+    size = cd.get("size") or {}
+    return {**base, **{k: cd[k] for k in ("entry", "entry_low", "entry_high", "stop", "target", "target_basis",
+                                          "max_days", "stop_pct", "target_pct", "rr", "atr_pct", "falsify",
+                                          "confidence", "confidence_why", "decision", "data_limits")},
+            "risk": {"ok": cd["decision"] == "후보", "qty": size.get("qty") or 0, "rr": cd["rr"],
+                     "problems": cd["reasons"][:3], "binding": size.get("binding")}}

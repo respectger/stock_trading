@@ -184,12 +184,15 @@ const TABS = {
         <summary>조건 추가</summary>
         <form id="rule-form" class="add-form">
           <select id="r-stock" required></select>
+          <select id="r-style"><option value="swing">스윙 (1~8주, 손절 2×ATR)</option><option value="short">단기 (1~5일, 손절 1.5×ATR)</option></select>
+          <div id="r-group"></div>
           <select id="r-type"></select>
           <div class="two">
             <input id="r-value" type="number" step="any" inputmode="decimal" placeholder="값">
             <input id="r-n" type="number" step="1" inputmode="numeric" placeholder="기간 N일">
           </div>
           <p id="r-hint" class="muted small"></p>
+          <button type="button" class="secondary small-btn" id="r-more">+ 이 조건을 묶음에 넣고 하나 더 (모두 맞아야 충족)</button>
           <button type="submit" id="r-btn">조건 추가</button>
           <p id="r-msg" class="error small" role="alert"></p>
         </form>
@@ -235,17 +238,39 @@ const TABS = {
       };
       $("#r-type").addEventListener("change", syncType);
       syncType();
+      const num = (el) => (el.classList.contains("hidden") || el.value === "" ? null : Number(el.value));
+      let group = [];
+      const cur = () => ({ type: $("#r-type").value, value: num($("#r-value")), n: num($("#r-n")) });
+      const showGroup = () => {
+        $("#r-group").innerHTML = group.length ? `<p class="small">묶음 (모두 맞아야 충족): ${group.map((g, i) =>
+          `<span class="pill">${esc(d.types[g.type].label)}${g.value != null ? ` ${g.value}` : ""}${g.n != null ? ` (${g.n}일)` : ""} <a href="#" data-drop="${i}">×</a></span>`).join(" ")}
+          <br><span class="muted">아래 조건까지 함께 저장돼요.</span></p>` : "";
+        $("#r-btn").textContent = group.length ? `묶음 조건 추가 (${group.length + 1}개)` : "조건 추가";
+        $("#r-more").disabled = group.length >= 3;
+      };
+      $("#r-group").addEventListener("click", (e) => {
+        const a = e.target.closest("a[data-drop]");
+        if (!a) return;
+        e.preventDefault(); group.splice(Number(a.dataset.drop), 1); showGroup();
+      });
+      $("#r-more").addEventListener("click", () => {
+        group.push(cur()); $("#r-value").value = ""; $("#r-n").value = ""; showGroup();
+      });
       $("#rule-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         $("#r-msg").textContent = "";
         const [market, ticker] = sel.value.split("/");
-        if (!ticker) { $("#r-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
-        const num = (el) => (el.classList.contains("hidden") || el.value === "" ? null : Number(el.value));
+        const targets = market === "ALL" ? d.stocks.filter((s) => !ticker || s.market === ticker)
+          : ticker ? [{ market, ticker }] : [];
+        if (!targets.length) { $("#r-msg").textContent = "관심종목을 먼저 추가하세요."; return; }
+        const body = group.length ? { type: "all", conds: [...group, cur()] } : cur();
         $("#r-btn").disabled = true;
         try {
-          await api("/api/signals/rules", { method: "POST", body: JSON.stringify({
-            ticker, market, type: $("#r-type").value, value: num($("#r-value")), n: num($("#r-n")) }) });
-          $("#r-value").value = ""; $("#r-n").value = "";
+          for (const t of targets) {
+            await api("/api/signals/rules", { method: "POST", body: JSON.stringify({
+              ticker: t.ticker, market: t.market, style: $("#r-style").value, ...body }) });
+          }
+          $("#r-value").value = ""; $("#r-n").value = ""; group = []; showGroup();
           await load();
         } catch (err) { $("#r-msg").textContent = err.message; }
         finally { $("#r-btn").disabled = false; }
@@ -1066,18 +1091,44 @@ function ruleRow(r, withName = true) {
       </div>
       <div>${esc(r.text)}</div>
       <div class="muted small">${esc(r.detail || "")}${r.bar_date ? ` · ${mdate(r.bar_date)} 봉` : ""}${src}</div>
+      ${r.card ? cardBox(r.card, r.currency) : ""}
       ${withName ? `<div class="rule-actions">
         <button class="secondary small-btn" data-act="toggle" data-id="${r.id}" data-on="${r.enabled ? 1 : 0}">${r.enabled ? "끄기" : "켜기"}</button>
-        <button class="secondary small-btn" data-act="bt" data-id="${r.id}">백테스트</button>
+        ${r.conds ? "" : `<button class="secondary small-btn" data-act="bt" data-id="${r.id}">백테스트</button>`}
         <button class="secondary small-btn danger" data-act="del" data-id="${r.id}">삭제</button></div>` : ""}
     </div>`;
 }
+// 신호 카드 (CLAUDE.md 5절)
+function cardBox(c, cur, title = "") {
+  if (!c) return "";
+  if (!c.ok) return `<div class="preview"><div class="row small"><b>${esc(title || "신호 카드")}</b><span>${esc(c.decision || "확인 불가")}</span></div>
+    ${(c.reasons || []).map((x) => `<p class="muted small">${esc(x)}</p>`).join("")}</div>`;
+  const no = c.decision !== "후보";
+  const ind = c.indicators || {};
+  return `<div class="preview">
+    <div class="row"><span>${esc(title || `신호 카드 · ${c.style_label}`)}</span><b class="${no ? "error" : ""}">${esc(c.decision)}</b></div>
+    <div class="row small"><span>진입 구간</span><span>${fmtPrice(c.entry_low, cur)} ~ ${fmtPrice(c.entry_high, cur)}</span></div>
+    <div class="row small"><span>손절 · 목표</span><span>${fmtPrice(c.stop, cur)} (-${c.stop_pct.toFixed(1)}%) · ${fmtPrice(c.target, cur)} (+${c.target_pct.toFixed(1)}%)</span></div>
+    <div class="row small"><span>R:R (비용 반영)</span><span class="${c.rr >= c.min_rr ? "" : "error"}">${c.rr.toFixed(2)} (최소 ${c.min_rr})</span></div>
+    <div class="row small"><span>제안 수량</span><span>${c.size ? (c.size.ok ? `${c.size.qty.toLocaleString("ko-KR")}주 (모의 계좌 기준)` : "0주") : "-"}</span></div>
+    <div class="row small"><span>확신도</span><span>${esc(c.confidence)}</span></div>
+    <p class="muted small">목표 기준: ${esc(c.target_basis)} · ATR(14) ${fmtPrice(c.atr, cur)} (${c.atr_pct.toFixed(1)}%) · 최대 ${c.max_days}거래일
+      ${ind.ma20 != null ? ` · 20일선 ${fmtPrice(ind.ma20, cur)}` : ""}${ind.ma60 != null ? ` · 60일선 ${fmtPrice(ind.ma60, cur)}` : ""}${ind.rsi != null ? ` · RSI ${ind.rsi.toFixed(0)}` : ""}</p>
+    <p class="small">반증: ${esc(c.falsify)}</p>
+    <p class="muted small">확신도 이유: ${esc(c.confidence_why)}</p>
+    ${c.reasons.map((w) => `<p class="warnbox">⛔ ${esc(w)}</p>`).join("")}
+    <p class="muted small">데이터 한계: ${c.data_limits.map(esc).join(" · ")} · ${mdate(c.bar_date)} 봉 기준</p>
+    <p class="muted small">${esc(c.note)} 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있어요.</p>
+  </div>`;
+}
+
 function renderSignals(d) {
   $("#rules").innerHTML = d.rules.length ? d.rules.map((r) => ruleRow(r)).join("")
     : `<p class="muted">아직 조건이 없어요. 위의 <b>조건 추가</b>에서 만들어 보세요.</p>`;
   if (!d.rules.length && d.stocks.length) $("#rule-card").open = true;
   $("#events").innerHTML = d.events.length ? d.events.map((e) => `
-      <div class="row small"><div><b>${esc(e.name)}</b> ${esc(e.rule)}<div class="muted">${esc(e.detail)}</div></div>
+      <div class="row small"><div><b>${esc(e.name)}</b> ${esc(e.rule)}<div class="muted">${esc(e.detail)}</div>
+        ${e.card && e.card.ok ? `<div class="muted">카드: <b>${esc(e.card.decision)}</b> · 손절 ${fmtPrice(e.card.stop, e.market === "KR" ? "KRW" : "USD")} · 목표 ${fmtPrice(e.card.target, e.market === "KR" ? "KRW" : "USD")} · R:R ${e.card.rr.toFixed(2)}</div>` : ""}</div>
         <span class="muted nowrap">${e.at.slice(5, 16).replace("T", " ")}</span></div>`).join("")
     : `<p class="muted small">아직 기록된 신호가 없어요.</p>`;
 }
@@ -1182,9 +1233,9 @@ function renderScreen(d) {
     return `<div class="rule"><div class="rule-top"><div><b>${esc(c.name)}</b> <span class="muted small">${esc(c.market)}:${esc(c.ticker)}</span></div>
       <span class="pill">${esc(c.style_label)}</span></div>
       <div class="small">${c.why.map(esc).join(" · ")}</div>
-      <div class="small">진입 ${fmtPrice(c.entry, cur)} 근처 · 손절 ${fmtPrice(c.stop, cur)} (-${c.stop_pct}%) · 목표 ${fmtPrice(c.target, cur)} (+${c.target_pct}%) · 최대 ${c.max_days}거래일
-        · R:R ${r.rr == null ? "-" : r.rr.toFixed(2)}</div>
-      <div class="muted small">반증: ${esc(c.falsify)}</div>
+      ${c.stop == null ? `<div class="muted small">신호 카드 확인 불가</div>` : `<div class="small">진입 ${fmtPrice(c.entry_low, cur)}~${fmtPrice(c.entry_high, cur)} · 손절 ${fmtPrice(c.stop, cur)} (-${c.stop_pct.toFixed(1)}%) · 목표 ${fmtPrice(c.target, cur)} (+${c.target_pct.toFixed(1)}%, ${esc(c.target_basis)}) · 최대 ${c.max_days}거래일
+        · R:R ${r.rr == null ? "-" : r.rr.toFixed(2)} · <b>${esc(c.decision)}</b></div>`}
+      ${c.falsify ? `<div class="muted small">반증: ${esc(c.falsify)}</div>` : ""}
       <div class="muted small">리스크 점검: ${r.ok ? `통과, 제안 ${r.qty}주 (모의 계좌 기준)` : `막힘 · ${(r.problems || []).map(esc).join(" ")}`} · 확신도 ${esc(c.confidence)} (${esc(c.confidence_why)})</div>
       <div class="muted small">${mdate(c.bar_date)} 봉 기준 · 20일 평균 거래대금 ${fmtPrice(c.amount20, cur)}</div>
       <div class="rule-actions">${c.in_watchlist ? `<span class="muted small">이미 관심종목</span>`
@@ -1517,20 +1568,26 @@ function renderBatch(r) {
 }
 
 // ---- 종목 상세 ----
-function chartSvg(bars, cur) {
+function chartSvg(bars, cur, ma20 = null, ma60 = null) {
   if (bars.length < 2) return `<p class="muted">차트를 그릴 데이터가 부족해요.</p>`;
   const W = 320, H = 140, P = 4;
   const closes = bars.map((b) => b.close);
-  const min = Math.min(...closes), max = Math.max(...closes), span = max - min || 1;
-  const pts = closes.map((c, i) =>
-    `${(P + (i / (closes.length - 1)) * (W - 2 * P)).toFixed(1)},${(H - P - ((c - min) / span) * (H - 2 * P)).toFixed(1)}`).join(" ");
+  const all = closes.concat((ma20 || []).filter((v) => v != null), (ma60 || []).filter((v) => v != null));
+  const min = Math.min(...all), max = Math.max(...all), span = max - min || 1;
+  const x = (i) => (P + (i / (closes.length - 1)) * (W - 2 * P)).toFixed(1);
+  const y = (c) => (H - P - ((c - min) / span) * (H - 2 * P)).toFixed(1);
+  const line = (vals) => vals.map((c, i) => (c == null ? null : `${x(i)},${y(c)}`)).filter(Boolean).join(" ");
   const up = closes[closes.length - 1] >= closes[0];
+  const ma = (vals, color, dash) => vals && vals.some((v) => v != null)
+    ? `<polyline points="${line(vals)}" fill="none" stroke="${color}" stroke-width="1.2" stroke-dasharray="${dash}"/>` : "";
+  const lo = Math.min(...closes), hi = Math.max(...closes);
   return `
-    <svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="종가 차트">
-      <polyline points="${pts}" fill="none" stroke="var(${up ? "--up" : "--down"})" stroke-width="2" stroke-linejoin="round"/>
+    <svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="종가와 이동평균 차트">
+      ${ma(ma60, "var(--muted)", "4 3")}${ma(ma20, "#d97706", "")}
+      <polyline points="${line(closes)}" fill="none" stroke="var(${up ? "--up" : "--down"})" stroke-width="2" stroke-linejoin="round"/>
     </svg>
-    <div class="row small muted"><span>${mdate(bars[0].date)} ~ ${mdate(bars[bars.length - 1].date)} 종가</span>
-      <span>최저 ${fmtPrice(min, cur)} · 최고 ${fmtPrice(max, cur)}</span></div>`;
+    <div class="row small muted"><span>${mdate(bars[0].date)} ~ ${mdate(bars[bars.length - 1].date)} 종가${ma20 ? " · 주황 20일선 · 회색 점선 60일선" : ""}</span>
+      <span>최저 ${fmtPrice(lo, cur)} · 최고 ${fmtPrice(hi, cur)}</span></div>`;
 }
 
 async function renderStock(market, ticker) {
@@ -1549,7 +1606,11 @@ async function renderStock(market, ticker) {
           <span class="${q ? dirClass(q.change) : ""}">${q ? `${fmtPct(q.change_pct)}` : ""}</span></div>
         <div class="muted small">${sourceLine(d)}</div>
       </div>
-      <div class="card">${chartSvg(d.bars, d.currency)}</div>
+      <div class="card">${chartSvg(d.bars, d.currency, d.ma20, d.ma60)}</div>
+      <div class="card"><h2>지금 진입한다면 (신호 카드)</h2>
+        <p class="muted small">조건 충족과 상관없이, 마지막 봉 기준으로 손절·목표·R:R을 계산해 본 거예요. R:R 1.5 미만이면 '매매 안 함'.</p>
+        ${["swing", "short"].map((k) => d.cards && d.cards[k] ? `<details ${k === "swing" ? "open" : ""}><summary class="small">${k === "swing" ? "스윙" : "단기"} · ${esc(d.cards[k].decision)}</summary>
+          ${cardBox(d.cards[k], d.currency, k === "swing" ? "스윙" : "단기")}</details>` : "").join("")}</div>
       <div class="card">
         <h2>최근 5일</h2>
         ${recent.map((b) => `<div class="row small"><span>${b.date}</span>

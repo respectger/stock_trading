@@ -21,6 +21,8 @@ from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
 from domains.stock import finder
+from domains.stock import card as card_mod
+from domains.stock import indicators as ind
 from domains.stock import screener as scr
 from concurrent.futures import ThreadPoolExecutor
 from domains.stock.prices import INDEXES
@@ -48,6 +50,8 @@ class RuleBody(BaseModel):
     value: float | None = None
     n: int | None = None
     note: str = Field(default="", max_length=60)
+    conds: list[dict] | None = Field(default=None, max_length=4)   # 묶음: 모두 맞아야 충족
+    style: str = Field(default="swing", pattern="^(swing|short)$")
 
 
 class RulePatch(BaseModel):
@@ -201,7 +205,13 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         if not push.subs():
             return
         for e in events[:5]:
-            push.send_async(f"{e['name']} 조건 충족", f"{e['rule']} · {e['detail']} (추천 아님)", "/#signals")
+            c = e.get("card") or {}
+            extra = ""
+            if c.get("ok"):
+                cur = mk.MARKETS[e["market"]]["currency"]
+                extra = (f" · 카드: {c['decision']} (손절 {cond.fmt_price(c['stop'], cur)}, 목표 {cond.fmt_price(c['target'], cur)},"
+                         f" R:R {c['rr']:.2f})")
+            push.send_async(f"{e['name']} 조건 충족", f"{e['rule']} · {e['detail']}{extra} (추천 아님)", "/#signals")
         if len(events) > 5:
             push.send_async("조건 충족 기록", f"그 밖에 {len(events) - 5}건이 더 있어요.", "/#signals")
 
@@ -292,8 +302,17 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         bars = prices.bars(it["ticker"], it["market"]) if res["ok"] else []
         rules = [r for r in signals.evaluate_all(names())
                  if r["ticker"] == it["ticker"] and r["market"] == it["market"]]
+        closes = [b["close"] for b in bars]
+        ma = {n: ind.sma_series(closes, n)[-120:] for n in (20, 60)}
+        cards = {}
+        if bars:
+            for style in card_mod.STYLES:
+                try:
+                    cards[style] = make_card(it["ticker"], it["market"], bars, style, 1, res)
+                except Exception as exc:
+                    cards[style] = {"ok": False, "decision": "확인 불가", "reasons": [str(getattr(exc, "detail", exc))[:160]]}
         return {**view(it, res), "bars": bars[-120:], "session": mk.session_status(it["market"]),
-                "rules": rules}
+                "rules": rules, "ma20": ma[20], "ma60": ma[60], "cards": cards}
 
     # ---- 조건 신호 (2단계) ----
     @router.get("/signals")
@@ -311,7 +330,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         if find(load(), ticker, market) is None:
             raise HTTPException(400, "관심종목에 있는 종목에만 조건을 걸 수 있어요.")
         try:
-            rule = signals.add_rule(ticker, market, body.type, body.value, body.n, body.note)
+            rule = signals.add_rule(ticker, market, body.type, body.value, body.n, body.note,
+                                    conds=body.conds, style=body.style)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
         return rule
@@ -451,6 +471,26 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             warns = ["손절가·목표가를 넣지 않아 1회 손실 한도와 R:R을 점검하지 못했어요."] + warns
         return {"order": order, "warnings": warns, "risk": risk_res,
                 "total_krw": order["qty"] * order["price"] * order["fx"] + sign * order["cost_local"] * order["fx"]}
+
+    def costs_for(market: str) -> tuple[float, float]:
+        st = book.settings()
+        if market == "KR":
+            return st["fee_pct_kr"], st["fee_pct_kr"] + st["tax_pct_kr_sell"]
+        return st["fee_pct_us"], st["fee_pct_us"]
+
+    def make_card(ticker: str, market: str, bars: list[dict], style: str, conditions: int, q: dict | None) -> dict:
+        """신호 카드 (5절). 수량은 모의 계좌 기준 risk_check."""
+        buy_c, sell_c = costs_for(market)
+        sess = mk.session_status(market, now_fn())
+        today = now_fn().astimezone(mk.MARKETS[market]["tz"]).date().isoformat()
+        intraday = sess["state"] == "open" and bool(bars) and bars[-1]["date"] == today
+        return card_mod.build(bars, mk.MARKETS[market]["currency"], style, conditions=conditions,
+                              buy_cost_pct=buy_c, sell_cost_pct=sell_c, source=(q or {}).get("source"),
+                              stale=bool((q or {}).get("stale")), intraday=intraday,
+                              size_fn=lambda e, st_, tg: risk_check(ticker, market, e, st_, tg))
+
+    signals.card_fn = lambda r, bars, q: make_card(r["ticker"], r["market"], bars, r.get("style") or "swing",
+                                                   len(r.get("conds") or []) or 1, q)
 
     @router.post("/risk/size")
     def risk_size(body: SizeBody):
@@ -1156,15 +1196,16 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         def one(r):
             try:
                 bars, res = prices.public_bars(r["ticker"], m)
-                return r, scr.features(scr.completed(bars, today), idx_bars), res.get("error")
-            except Exception as exc:     # 한 종목 실패가 전체를 막지 않게
-                return r, None, str(exc)[:120]
+                cb = scr.completed(bars, today)
+                return r, scr.features(cb, idx_bars), cb, res
+            except Exception:            # 한 종목 실패가 전체를 막지 않게
+                return r, None, [], {}
 
         with ThreadPoolExecutor(max_workers=4) as pool:   # 출처 부담을 줄이려고 동시에 4개만
             got = list(pool.map(one, scan))
         picks = {"swing": [], "short": []}
         no_feat, thin = 0, 0
-        for r, f, _err in got:
+        for r, f, cb, res in got:
             if f is None:
                 no_feat += 1
                 continue
@@ -1174,20 +1215,15 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             for style in picks:
                 ok, score, why = scr.match(f, style)
                 if ok:
-                    picks[style].append((score, r, f, why))
+                    picks[style].append((score, r, f, why, cb, res))
         cands = []
         for style, lst in picks.items():
             lst.sort(key=lambda x: -x[0])
-            for score, r, f, why in lst[:scr.MAX_PER_STYLE]:
-                c = scr.card(r, f, style, why)
+            for score, r, f, why, cb, res in lst[:scr.MAX_PER_STYLE]:
+                cd = make_card(r["ticker"], m, cb, style, 1, res)
+                c = scr.card(r, f, style, why, cd)
                 c["in_watchlist"] = (r["ticker"], m) in watched
                 c["score"] = score
-                try:
-                    rc = risk_check(r["ticker"], m, c["entry"], c["stop"], c["target"])
-                    c["risk"] = {"ok": rc.get("ok"), "qty": rc.get("qty"), "rr": rc.get("rr"),
-                                 "problems": rc.get("blocked", [])[:3], "binding": rc.get("binding")}
-                except HTTPException as exc:
-                    c["risk"] = {"ok": False, "qty": 0, "rr": None, "problems": [str(exc.detail)]}
                 cands.append(c)
         now = now_fn().astimezone(mk.KST)
         out = {"market": m, "created_at": now.isoformat(timespec="seconds"), "session": sess["label"],
@@ -1207,8 +1243,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         Store(journal_root / "screening").append_jsonl(now.date().isoformat(), {
             "event": "screen_run", "at": out["created_at"], "market": m, "params": out["params"],
             "universe": out["universe"], "scanned": out["scanned"],
-            "candidates": [{k: c[k] for k in ("ticker", "name", "style", "bar_date", "entry", "stop", "target",
-                                              "why", "falsify")} | {"risk_ok": c["risk"]["ok"]} for c in cands]})
+            "candidates": [{k: c.get(k) for k in ("ticker", "name", "style", "bar_date", "entry", "stop", "target",
+                                                  "why", "falsify", "decision")} | {"risk_ok": c["risk"]["ok"]} for c in cands]})
         return out
 
     @router.post("/auto/run")
