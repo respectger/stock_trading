@@ -363,6 +363,17 @@ def run(s: requests.Session, pin: str) -> None:
         card_ = ((j(s.get(f"{BASE}/api/stocks/{m_}/{t_}")).get("cards") or {}).get("swing") or {})
         check(f"신호 카드에 공시 반영 {m_}:{t_}", bool(dc.get("ok")) and bool(card_.get("data_limits")),
               f"{card_.get('decision')} · 한계 {len(card_.get('data_limits') or [])}개")
+    # ---- 매크로 (FRED 공개 CSV, 키 없음) ----
+    mc_ = j(s.get(f"{BASE}/api/macro", timeout=120))
+    rows_ = mc_.get("rows") or []
+    check("매크로 지표 (FRED 공개 CSV)", bool(mc_.get("ok")) and len(rows_) >= 5,
+          " · ".join(f"{r['name']} {r['text']} ({r['date']})" for r in rows_) + (f" · 못 받음 {mc_.get('errors')}" if mc_.get("errors") else "")
+          if mc_.get("ok") else str(mc_.get("text")))
+    rg_ = mc_.get("regime") or {}
+    check("시장 환경 판정", rg_.get("label") in ("보통", "주의", "위험 회피"), f"{rg_.get('label')} · {', '.join(rg_.get('why') or []) or '특이 사항 없음'}")
+    card_m = ((j(s.get(f"{BASE}/api/stocks/KR/005930")).get("cards") or {}).get("swing") or {})
+    check("신호 카드에 시장 환경 반영", rg_.get("level", 0) == 0 or any("시장 환경" in x for x in card_m.get("data_limits") or []),
+          f"카드 한계 {len(card_m.get('data_limits') or [])}개")
     # ---- 시장 스크리닝 (실제 종목 목록 + 일봉) ----
     for m in ("KR", "US"):
         sr = s.post(f"{BASE}/api/screen", json={"market": m, "scan_n": 10}, timeout=300)

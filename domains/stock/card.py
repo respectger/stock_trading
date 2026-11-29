@@ -38,6 +38,7 @@ def rr_after_costs(entry: float, stop: float, target: float, buy_cost_pct: float
 def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: int = 1,
           buy_cost_pct: float = 0.0, sell_cost_pct: float = 0.0, source: str | None = None,
           stale: bool = False, intraday: bool = False, disclosure: dict | None = None,
+          macro: dict | None = None,
           size_fn: Callable[[float, float, float], dict] | None = None) -> dict:
     st = STYLES.get(style) or STYLES["swing"]
     a = atr(bars, 14)
@@ -106,6 +107,14 @@ def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: 
             limits.extend(da.get("notes") or [])
         else:
             limits.append(str(disclosure.get("text") or "공시 확인 불가"))
+
+    # 시장 환경 (macro.regime). 위험 회피면 경고 + 확신도 낮음, 매매를 막지는 않음
+    if macro is not None:
+        from domains.stock import macro as macro_mod
+        lines, lower = macro_mod.card_effect(macro.get("regime") if macro.get("ok") else None)
+        limits.extend(lines)
+        if lower and conf != "낮음":
+            conf, conf_why = "낮음", "시장 환경이 '위험 회피'라 낮춤. " + conf_why
 
     size = None
     if size_fn is not None and not reasons:

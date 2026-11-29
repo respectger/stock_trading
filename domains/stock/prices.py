@@ -410,6 +410,16 @@ class PublicProvider:
         first = ds_[0] if isinstance(ds_, (list, tuple)) else ds_
         return str(first)[:10]
 
+    @staticmethod
+    def macro_series(series_id: str, days: int = 120) -> str:
+        """FRED 공개 CSV 원문 (키 필요 없음)."""
+        import requests
+        start = (datetime.now(KST).date() - timedelta(days=days)).isoformat()
+        r = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": series_id, "cosd": start},
+                         timeout=15, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        return r.text
+
     def flows(self, ticker: str, market: str) -> list[dict]:
         """국내 종목 투자자별 일별 순매수 원본 행 (네이버 증권 모바일). 미국은 빈 목록."""
         if market != "KR":

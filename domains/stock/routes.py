@@ -23,6 +23,7 @@ from domains.stock import journal as jr
 from domains.stock import finder
 from domains.stock import disclosures as disc_mod
 from domains.stock import flows as flows_mod
+from domains.stock import macro as macro_mod
 from domains.stock.sector import SOURCES as SECTOR_SOURCES, SectorService
 from domains.stock import card as card_mod
 from domains.stock import indicators as ind
@@ -391,6 +392,42 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         a = disc_mod.assess(out["items"], today, earnings_date=out.get("earnings_date"), style=style)
         return {**out, "assess": a, "text": disc_mod.describe(a)}
 
+    macro_lock = threading.Lock()
+
+    def macro_snapshot() -> dict:
+        """FRED 매크로 지표 + 시장 환경. 6시간 캐시. 일부만 받아도 받은 것만 쓴다."""
+        fn = getattr(prices.provider, "macro_series", None)
+        if fn is None:
+            return {"ok": False, "text": "매크로 확인 불가 (제공자 미지원)", "source": None}
+        with macro_lock:
+            cached = cache.read("macro_snapshot", None)
+            now = time.time()
+            if cached and now - cached["ts"] < 6 * 3600:
+                return cached["out"]
+            stats, errors = {}, []
+            for sid in macro_mod.SERIES:
+                try:
+                    st_ = macro_mod.stat(macro_mod.parse_csv(fn(sid)))
+                    if st_:
+                        stats[sid] = st_
+                    else:
+                        errors.append(sid)
+                except Exception as exc:
+                    errors.append(f"{sid} ({type(exc).__name__})")
+            if not stats:
+                if cached:
+                    return {**cached["out"], "stale": True}
+                return {"ok": False, "text": f"매크로 확인 불가 ({', '.join(errors[:3])})", "source": macro_mod.SOURCE}
+            rg = macro_mod.regime(stats)
+            rows = [{"id": k, "name": macro_mod.SERIES[k][0], "date": v["date"], "value": v["value"],
+                     "text": macro_mod.fmt(k, v["value"]), "chg20": v["chg20"], "chg20_pct": v["chg20_pct"]}
+                    for k, v in stats.items()]
+            out = {"ok": True, "rows": rows, "regime": rg, "errors": errors, "source": macro_mod.SOURCE,
+                   "text": f"시장 환경 {rg['label']}" + (f": {', '.join(rg['why'])}" if rg["why"] else ""),
+                   "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+            cache.write("macro_snapshot", {"ts": now, "out": out})
+            return out
+
     def strength(market: str, bars: list[dict]) -> dict | None:
         """지수 대비 상대강도 (20·60일 수익률 차이, %p). 지수: 국내 코스피, 미국 S&P 500."""
         idx_key = scr.INDEX_FOR[market]
@@ -600,7 +637,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         return card_mod.build(bars, mk.MARKETS[market]["currency"], style, conditions=conditions,
                               buy_cost_pct=buy_c, sell_cost_pct=sell_c, source=(q or {}).get("source"),
                               stale=bool((q or {}).get("stale")), intraday=intraday,
-                              disclosure=disclosures_for(ticker, market, style),
+                              disclosure=disclosures_for(ticker, market, style), macro=macro_snapshot(),
                               size_fn=lambda e, st_, tg: risk_check(ticker, market, e, st_, tg))
 
     signals.card_fn = lambda r, bars, q: make_card(r["ticker"], r["market"], bars, r.get("style") or "swing",
@@ -1035,6 +1072,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                                 rules=signals.evaluate_all(names()), events=signals.events(200), portfolio=pf,
                                 orders=book.orders(), order_settings=orders_svc.settings(),
                                 orders_today=orders_svc._orders_today(),
+                                macro=macro_snapshot(),
                                 disclosures={(w["ticker"], w["market"]): disclosures_for(w["ticker"], w["market"])
                                              for w in watch if w["market"] in brief_mod.STOCK_MARKETS[market]})
             briefs.write(b["id"], b)
@@ -1071,6 +1109,10 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                     push.send_async("주간 복기", body, "/#journal")
 
     app.state.scheduled_briefs = scheduled_briefs
+
+    @router.get("/macro")
+    def macro_now():
+        return macro_snapshot()
 
     @router.get("/briefs")
     def list_briefs():

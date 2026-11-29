@@ -1453,6 +1453,12 @@ function renderBrief(b) {
           <div class="small muted">${mdate(s.bar_date)} 봉 · ${esc(s.source || "")} · ${hhmm(s.fetched_at)} 조회${s.stale ? " (이전 값)" : ""}</div>`}
         </div>`).join("") : `<p class="muted small">이 시장 관심종목이 없어요.</p>`}
     </div>
+    ${b.macro ? `<div class="card"><h2>매크로 · 시장 환경 ${b.macro.ok ? `<span class="${b.macro.regime.level >= 2 ? "error" : b.macro.regime.level === 1 ? "warn" : ""}">${esc(b.macro.regime.label)}</span>` : ""}</h2>
+      ${b.macro.ok ? `${b.macro.regime.why.length ? `<p class="small">${esc(b.macro.regime.why.join(", "))}</p>` : ""}
+        ${b.macro.rows.map((r) => `<div class="row small"><span>${esc(r.name)}</span><span>${esc(r.text)}
+          <span class="muted">20일 ${r.chg20 == null ? "-" : (r.chg20 > 0 ? "+" : "") + r.chg20.toFixed(2)} · ${esc(r.date)}</span></span></div>`).join("")}
+        <p class="muted small">출처 ${esc(b.macro.source)} · ${at(b.macro.fetched_at)} 조회${b.macro.stale ? " (이전 값)" : ""}. 관측일 기준이라 하루 이상 늦을 수 있어요. ${esc(b.macro.regime.note)}</p>`
+        : `<p class="muted small">${esc(b.macro.text)}</p>`}</div>` : ""}
     ${b.disclosures ? `<div class="card"><h2>공시 (최근 3일)·실적 일정</h2>${b.disclosures.length ? b.disclosures.map((r) => `
       <div class="row small"><div><b>${esc(r.name)}</b> <span class="muted">${esc(r.date)}</span><div>${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)}</a>` : esc(r.title)}</div></div>
         <div class="right ${DISC_LV[r.level][1]}">${esc(r.kind)} ${DISC_LV[r.level][0]}</div></div>`).join("") : `<p class="muted small">최근 3일 공시 없음</p>`}
