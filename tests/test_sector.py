@@ -31,7 +31,12 @@ class Prov:
         return {"005930": {"sector": "통신 및 방송 장비 제조업", "industry": "휴대폰"},
                 "000660": {"sector": "반도체 제조업", "industry": None}} if market == "KR" else {}
 
+    calls = 0
+
     def sector_one(self, t, m):
+        Prov.calls += 1
+        if t == "035720":
+            return {"sector": "양방향미디어와서비스", "industry": None, "source": "네이버 금융 업종"}
         return {"sector": "Technology", "industry": "Software"} if t == "XYZ" else None
 
 
@@ -44,6 +49,12 @@ def test_sector_service_priority(tmp_path):
     assert svc.get("999999", "KR") is None
     assert svc.get("XYZ", "US")["source"].startswith("yfinance")
     assert svc.get("NOPE", "US") is None
+    # 표에 없는 국내 종목 → 네이버 업종, 한 번 찾으면 저장해 다시 묻지 않음
+    n = Prov.calls
+    assert svc.get("035720", "KR")["sector"] == "양방향미디어와서비스"
+    assert SectorService(Store(tmp_path), Prov()).get("035720", "KR")["source"] == "네이버 금융 업종"
+    assert Prov.calls == n + 1
+    assert svc.known("KR")["035720"] == "양방향미디어와서비스" and "005930" in svc.known("KR")
 
 
 class Fake(Prov):

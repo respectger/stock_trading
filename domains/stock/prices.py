@@ -197,12 +197,29 @@ class PublicProvider:
 
     @staticmethod
     def sector_one(ticker: str, market: str) -> dict | None:
-        """S&P 500 밖 미국 종목: yfinance 종목 정보의 섹터."""
-        if market != "US":
-            return None
+        """한 종목 섹터. 국내: 네이버 금융 종목 페이지의 업종, 미국: yfinance 종목 정보."""
+        if market == "KR":
+            import re
+            import requests
+            r = requests.get("https://finance.naver.com/item/main.naver", params={"code": ticker}, timeout=8,
+                             headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            raw = r.content
+            for enc in ("utf-8", "euc-kr", "cp949"):
+                try:
+                    html = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                return None
+            m = re.search(r"type=upjong&(?:amp;)?no=(\d+)[^>]*>\s*([^<]+?)\s*<", html)
+            return {"sector": m.group(2).strip(), "industry": None, "source": "네이버 금융 업종"} if m else None
         import yfinance as yf
         info = yf.Ticker(ticker).get_info() or {}
-        return {"sector": info.get("sector"), "industry": info.get("industry")} if info.get("sector") else None
+        if not info.get("sector"):
+            return None
+        return {"sector": info.get("sector"), "industry": info.get("industry"), "source": "yfinance 종목 정보"}
 
     @staticmethod
     def _kr_universe() -> dict:

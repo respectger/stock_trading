@@ -1278,8 +1278,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             got = list(pool.map(one, scan))
         picks = {"swing": [], "short": []}
         no_feat, thin = 0, 0
-        sec_tbl, sec_ov = sectors.table(m), sectors.overrides()
-        sec_of = lambda t: sec_ov.get(f"{m}:{t}") or (sec_tbl.get(t) or {}).get("sector")  # noqa: E731
+        sec_known = sectors.known(m)
+        sec_of = lambda t: sec_known.get(t)  # noqa: E731
         groups: dict[str, list[float]] = {}
         for r, f, cb, res in got:
             if f is None:
@@ -1301,7 +1301,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 cd = make_card(r["ticker"], m, cb, style, 1, res)
                 c = scr.card(r, f, style, why, cd)
                 c["in_watchlist"] = (r["ticker"], m) in watched
-                c["sector"] = sec_of(r["ticker"])
+                c["sector"] = sec_of(r["ticker"]) or sectors.name(r["ticker"], m)   # 후보만 한 종목씩 조회
                 if m == "KR":
                     fl = flows_for(r["ticker"], m)
                     c["flows"] = {"ok": fl["ok"], "text": fl["text"],
@@ -1320,7 +1320,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                "sectors": sorted(({"sector": k, "count": len(v), "avg_rs_pct": sum(v) / len(v)}
                                   for k, v in groups.items() if len(v) >= 2),
                                  key=lambda x: -x["avg_rs_pct"])[:8],
-               "sector_source": SECTOR_SOURCES[m] if sec_tbl else "확인 불가 (섹터 목록을 못 받았어요)",
+               "sector_source": SECTOR_SOURCES[m] if sec_known else "확인 불가 (섹터 목록을 못 받았어요)",
                "notes": [
                    "필터는 가설이에요. 후보는 추천이 아니며, 확신도는 백테스트 전이라 '낮음'이에요.",
                    "관심종목에 추가한 뒤 자동매매 화면의 '게이트 통과 전략 찾기'로 먼저 검증하세요.",

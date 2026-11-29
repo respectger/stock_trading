@@ -312,9 +312,17 @@ def run(s: requests.Session, pin: str) -> None:
                 import FinanceDataReader as fdr_
                 df_ = fdr_.StockListing("KRX-DESC")
                 row_ = df_[df_[df_.columns[0]].astype(str) == t_]
-                dbg = f" · 열 {list(df_.columns)} · 행 {row_.head(1).to_dict('records')}"
+                dbg = f" · KRX-DESC 행 {row_.head(1).to_dict('records')}"
             except Exception as exc:
                 dbg = f" · KRX-DESC 실패 {type(exc).__name__}: {str(exc)[:80]}"
+            try:
+                import requests as rq
+                rr = rq.get("https://finance.naver.com/item/main.naver", params={"code": t_}, timeout=8,
+                            headers={"User-Agent": "Mozilla/5.0"})
+                i_ = rr.content.find(b"upjong")
+                dbg += f" · 네이버 HTTP {rr.status_code}, upjong 주변 {rr.content[max(0, i_ - 80):i_ + 120]!r}"
+            except Exception as exc:
+                dbg += f" · 네이버 실패 {type(exc).__name__}"
         check(f"섹터 분류 {m_}:{t_}", bool(sec.get("sector")), f"{sec.get('sector')} ({sec.get('source')}){dbg}")
         check(f"지수 대비 상대강도 {m_}:{t_}", st_.get("rs60") is not None,
               f"60일 {st_.get('ret60', 0):+.1f}% vs {st_.get('index')} {st_.get('idx60', 0):+.1f}%")
