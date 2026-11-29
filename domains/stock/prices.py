@@ -98,7 +98,11 @@ class PublicProvider:
 
     def name(self, ticker: str, market: str) -> str | None:
         if market == "KR":
-            return self._kr_names().get(ticker)
+            try:
+                hit = self._kr_names().get(ticker)
+            except Exception:          # KRX 목록 서버가 막히는 때가 있음 (Access Denied)
+                hit = None
+            return hit or self._naver_name(ticker)
         import yfinance as yf
         info = yf.Ticker(ticker).get_info() or {}
         return info.get("shortName") or info.get("longName")
@@ -111,10 +115,30 @@ class PublicProvider:
             if cached and cached.get("date") == today:
                 return cached["names"]
             import FinanceDataReader as fdr
-            df = fdr.StockListing("KRX")
+            try:
+                df = fdr.StockListing("KRX")
+            except Exception:
+                if cached:                 # 오늘 못 받으면 이전 목록이라도 쓴다
+                    return cached["names"]
+                raise
             names = {str(r["Code"]): str(r["Name"]) for _, r in df.iterrows()}
             self.cache.write("krx_names", {"date": today, "names": names})
             return names
+
+
+    @staticmethod
+    def _naver_name(ticker: str) -> str | None:
+        """KRX 목록을 못 받을 때 대신 쓰는 네이버 증권 종목 정보 (이름만)."""
+        try:
+            import requests
+            r = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/basic", timeout=5,
+                             headers={"User-Agent": "Mozilla/5.0"})
+            if r.ok:
+                name = (r.json() or {}).get("stockName")
+                return str(name) if name else None
+        except Exception:
+            pass
+        return None
 
 
 def quote_from_bars(bars: list[Bar]) -> dict | None:
@@ -135,6 +159,38 @@ def quote_from_bars(bars: list[Bar]) -> dict | None:
     }
 
 
+def overlay_live(res: dict, hit: dict, market: str) -> dict:
+    """공개 시세 결과의 현재가를 토스 현재가로 바꾼다. 전일 종가는 일봉에서 가져온다.
+
+    토스 시각의 (시장 현지) 날짜보다 마지막 일봉 날짜가 같거나 늦으면 그 봉은 '오늘 봉'이므로 그 전 봉이 전일 종가.
+    """
+    q = dict(res["quote"] or {})
+    bars_last = q.get("bar_date")
+    live_day = None
+    at = hit.get("at")
+    if at:
+        try:
+            dt = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                from domains.stock.market import MARKETS
+                dt = dt.astimezone(MARKETS[market]["tz"])
+            live_day = dt.date().isoformat()
+        except ValueError:
+            live_day = None
+    prev = q.get("prev_close")
+    if live_day and bars_last and bars_last < live_day:
+        prev = q.get("price")                 # 오늘 봉이 아직 없음 → 마지막 봉 종가가 전일 종가
+    price = hit["price"]
+    # 국내는 하루 가격제한폭이 ±30%: 그보다 크게 다르면 일봉과 맞지 않는 값이라 쓰지 않는다 (추정하지 않음).
+    if market == "KR" and prev and abs(price / prev - 1) > 0.305:
+        return {**res, "live_mismatch": True}
+    q.update({"price": price, "prev_close": prev,
+              "change": (price - prev) if prev else None,
+              "change_pct": ((price - prev) / prev * 100) if prev else None,
+              "live_at": at, "live_day": live_day})
+    return {**res, "quote": q, "price_source": "토스증권 Open API", "price_fetched_at": hit.get("fetched_at")}
+
+
 class PriceService:
     """캐시를 거쳐 가격을 준다. 캐시가 유효하면 인터넷에 다시 묻지 않는다."""
 
@@ -146,6 +202,7 @@ class PriceService:
         self.clock = clock
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
+        self.live = None   # 토스 현재가 (toss_live.TossLive). 없거나 실패하면 공개 시세만 쓴다.
 
     @staticmethod
     def _key(ticker: str, market: str) -> str:
@@ -156,6 +213,17 @@ class PriceService:
             return self._locks.setdefault(key, threading.Lock())
 
     def get(self, ticker: str, market: str, force: bool = False) -> dict:
+        res = self._get_public(ticker, market, force)
+        if self.live is not None and res.get("ok") and market in ("KR", "US"):
+            try:
+                hit = self.live.price(ticker, market)
+            except Exception:
+                hit = None
+            if hit:
+                res = overlay_live(res, hit, market)
+        return res
+
+    def _get_public(self, ticker: str, market: str, force: bool = False) -> dict:
         key = self._key(ticker, market)
         with self._lock_for(key):
             cached = self.cache.read(key, None)
@@ -226,6 +294,11 @@ class PriceService:
             return entry
 
     def get_many(self, items: list[tuple[str, str]], force: bool = False) -> dict[tuple[str, str], dict]:
+        if self.live is not None and items:
+            try:
+                self.live.prefetch(items, force=force)     # 토스는 여러 종목을 한 번에 묻는다
+            except Exception:
+                pass
         # 동시에 최대 4개만 요청해서 출처에 부담을 주지 않는다.
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = {it: pool.submit(self.get, it[0], it[1], force) for it in items}

@@ -23,6 +23,7 @@ from domains.stock import journal as jr
 from domains.stock.prices import INDEXES
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, PriceService, PublicProvider
+from domains.stock.toss_live import TossLive
 from domains.stock.signals import SignalService
 from core.notify import PushService
 
@@ -137,7 +138,8 @@ class PushEndpointBody(BaseModel):
 
 
 def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, background=False,
-             orders_dir=None, push_session=None, reports_dir=None, briefs_dir=None, clock=None) -> None:
+             orders_dir=None, push_session=None, reports_dir=None, briefs_dir=None, clock=None,
+             toss_factory=None) -> None:
     """background=True 면 앱이 켜져 있는 동안 새로고침 주기마다 조건을 확인한다 (run.py 에서 켬)."""
     store: Store = app.state.store
     cache = Store(cache_dir or ROOT / "data" / "cache" / "prices")
@@ -149,6 +151,13 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     prices = PriceService(provider or PublicProvider(cache), cache,
                           ttl_seconds=lambda: refresh_minutes() * 60)
     app.state.prices = prices
+    # 토스 조회 연결: 실제 사용(provider 없음)일 때만 .env 키로 켠다. 키가 없으면 꺼진 채 공개 시세만.
+    if toss_factory is None and provider is None:
+        from domains.stock.toss_client import TossReadClient
+        toss_factory = TossReadClient.from_env
+    toss = TossLive(toss_factory)
+    prices.live = toss
+    app.state.toss = toss
     journal_root = Path(journal_dir).parent if journal_dir else ROOT / "journal"
     push = PushService(store, Path(app.state.settings.data_dir) / "vapid_private.pem", push_session)
     app.state.push = push
@@ -922,6 +931,36 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         if not push.subs():
             raise HTTPException(400, "알림을 켠 기기가 없어요. 먼저 '알림 켜기'를 눌러 주세요.")
         return push.send_all("테스트 알림", "알림이 잘 와요. 조건이 충족되면 이렇게 알려 드려요.", "/#signals")
+
+    # ---- 토스 조회 연결 (GET 전용, 주문 없음) ----
+    @router.get("/toss/status")
+    def toss_status():
+        return toss.status()
+
+    @router.post("/toss/retry")
+    def toss_retry():
+        toss.retry_now()
+        res = toss.holdings(force=True) if toss.client() is not None else None
+        return {**toss.status(), "checked": res is not None}
+
+    @router.get("/toss/holdings")
+    def toss_holdings(force: bool = False):
+        res = toss.holdings(force=force)
+        if not res.get("ok"):
+            return {**res, "status": toss.status()}
+        rows = res["items"]
+        tot = {}
+        for r in rows:
+            cur = r.get("currency") or ("KRW" if r.get("market") == "KR" else "USD")
+            t = tot.setdefault(cur, {"value": 0.0, "cost": 0.0, "pnl": 0.0, "missing": 0})
+            if r.get("value") is None or r.get("cost") is None:
+                t["missing"] += 1
+                continue
+            t["value"] += r["value"]
+            t["cost"] += r["cost"]
+            t["pnl"] += r["value"] - r["cost"]
+        return {**res, "totals": tot, "status": toss.status(),
+                "note": "읽기 전용이에요. 모의 계좌·모의 주문과는 따로이며, 이 화면에서 주문은 나가지 않아요."}
 
     app.include_router(router)
 

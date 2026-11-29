@@ -274,6 +274,13 @@ def run(s: requests.Session, pin: str) -> None:
     names = z.namelist()
     check("백업 zip (비밀 값 제외)", any("watchlist" in n for n in names)
           and not any(x in n for n in names for x in (".env", "session_secret", "vapid", "push_sub")), f"{len(names)}개 파일")
+    # ---- 토스 조회 (CI 에는 키가 없음 → 꺼진 상태로 공개 시세 동작) ----
+    ts = j(s.get(f"{BASE}/api/toss/status"))
+    check("토스 키 없을 때 꺼짐", ts.get("configured") is False, str(ts.get("error") or ""))
+    th = j(s.get(f"{BASE}/api/toss/holdings"))
+    check("토스 키 없으면 보유 화면 안내", th.get("ok") is False and "키" in (th.get("error") or ""))
+    wl2 = j(s.get(f"{BASE}/api/watchlist"))["items"]
+    check("토스 없이 공개 시세 그대로", all(i.get("ok") and "price_source" not in i for i in wl2))
     check("알림 키 준비", len(j(s.get(f"{BASE}/api/push/key")).get("public_key", "")) > 80)
     check("로그아웃", s.post(f"{BASE}/api/logout").ok and s.get(f"{BASE}/api/watchlist").status_code == 401)
 
@@ -292,7 +299,7 @@ def screenshots(pin: str) -> None:
         page.fill("input[type=password]", pin)
         page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
-        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief", "journal"], 1):
+        for i, tab in enumerate(["watchlist", "stock/KR/005930", "signals", "orders", "settings", "backtest", "brief", "journal", "holdings"], 1):
             page.goto(f"{BASE}/#{tab}")
             page.wait_for_timeout(2500)
             page.screenshot(path=str(OUT / f"{i}_{tab.replace('/', '_')}.png"), full_page=True)
@@ -305,7 +312,7 @@ def screenshots(pin: str) -> None:
         if link.count():
             link.click()
             page.wait_for_timeout(1500)
-            page.screenshot(path=str(OUT / "9_backtest_batch.png"), full_page=True)
+            page.screenshot(path=str(OUT / "10_backtest_batch.png"), full_page=True)
             wide = page.evaluate("document.documentElement.scrollWidth > window.innerWidth + 1")
             check("휴대폰 화면 여러 종목 백테스트 (가로 넘침 없음)", not wide)
         else:

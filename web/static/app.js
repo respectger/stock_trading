@@ -67,6 +67,9 @@ function mdate(iso) { return iso ? iso.slice(5, 10).replace("-", "/") : "-"; }
 function sourceLine(it) {
   if (!it.ok) return `<span class="error">가격 못 가져옴: ${esc(it.error || "")}</span>`;
   const stale = it.stale ? `<span class="warn">이전 값 (새로 받기 실패)</span> · ` : "";
+  if (it.price_source) {
+    return `${stale}현재가 ${esc(it.price_source)} ${hhmm(it.price_fetched_at || it.fetched_at)} · 등락 기준 ${esc(it.source)} ${mdate(it.quote.bar_date)} 봉`;
+  }
   return `${stale}${esc(it.source)} · ${mdate(it.quote.bar_date)} 봉 · ${hhmm(it.fetched_at)} 조회`;
 }
 
@@ -292,6 +295,55 @@ const TABS = {
       } catch (err) { $("#br-body").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
     },
   },
+  holdings: {
+    title: "내 실제 보유",
+    nav: "orders",
+    render: () => `
+      <a href="#orders" class="back">‹ 모의 주문</a>
+      <div class="mockbar">토스증권 계좌 읽기 전용 · 이 화면에서 주문은 나가지 않아요</div>
+      <div id="hd-body"><p class="muted">불러오는 중…</p></div>
+      <button class="secondary" id="hd-refresh">새로 고침</button>`,
+    after: async () => {
+      const money = (v, cur) => v == null ? "확인 불가" : fmtPrice(v, cur);
+      const load = async (force) => {
+        try {
+          const d = await api(`/api/toss/holdings${force ? "?force=true" : ""}`);
+          if (!d.ok) {
+            $("#hd-body").innerHTML = `<div class="card"><p>${d.configured === false ? "토스 조회 전용 키가 없어 연결되지 않았어요." : "토스에 연결하지 못했어요."}</p>
+              <p class="error small">${esc(d.error || "")}</p>
+              <p class="muted small">설정 탭 → 토스증권 연결에서 상태를 볼 수 있어요. 키는 PC의 <code>.env</code>에만 넣고, 토스 WTS에서 이 PC의 IP를 허용해야 해요.</p></div>`;
+            return;
+          }
+          const tot = Object.entries(d.totals || {}).map(([cur, t]) => `
+            <div class="row"><span>${cur === "KRW" ? "국내 (원)" : "미국 (달러)"}</span>
+              <span class="right">${t.cost ? `평가 ${money(t.value, cur)}<br><span class="${dirClass(t.pnl)}">${fmtPrice(t.pnl, cur)} (${fmtPct(t.pnl / t.cost * 100)})</span>` : "확인 불가"}
+              ${t.missing ? `<br><span class="muted small">${t.missing}종목은 값이 없어 합계에서 빠짐</span>` : ""}</span></div>`).join("");
+          const pct = (v) => v == null ? "확인 불가" : fmtPct(v);
+          const sums = (d.summaries || []).map((m) => `
+            <div class="card"><h2>계좌 합계 <span class="muted small">${esc(m.account)} · 토스 계산 · 원화</span></h2>
+              <div class="row"><span>평가금액</span><span class="right">${money(m.value, "KRW")}</span></div>
+              <div class="row"><span>매입금액</span><span class="right">${money(m.cost, "KRW")}</span></div>
+              <div class="row"><span>평가손익</span><span class="right ${dirClass(m.pnl)}">${money(m.pnl, "KRW")} (${pct(m.pnl_pct)})</span></div>
+              <div class="row"><span>비용 뺀 손익</span><span class="right ${dirClass(m.pnl_after_cost)}">${money(m.pnl_after_cost, "KRW")} (${pct(m.pnl_after_cost_pct)})</span></div>
+              <div class="row"><span>오늘 손익</span><span class="right ${dirClass(m.daily_pnl)}">${money(m.daily_pnl, "KRW")}</span></div>
+            </div>`).join("");
+          $("#hd-body").innerHTML = `${sums}
+            ${d.items.length ? `<div class="card"><h2>종목 합계 <span class="muted small">통화별</span></h2>${tot}</div>` : ""}
+            <div class="card"><h2>보유 종목 <span class="muted small">${d.items.length}개 · 계좌 ${d.accounts.map((a) => esc(a.label)).join(", ")}</span></h2>
+              ${d.items.length ? "" : `<p class="muted small">지금 보유한 종목이 없어요.</p>`}
+              ${d.items.map((h) => { const cur = h.currency || (h.market === "KR" ? "KRW" : "USD"); return `
+                <div class="row small"><div><b>${esc(h.name || h.symbol)}</b> <span class="muted">${esc(h.symbol)}</span>
+                  <div class="muted">${h.quantity == null ? "수량 확인 불가" : `${h.quantity}주`} · 평균 ${money(h.avg_price, cur)} · 현재 ${money(h.price, cur)}</div></div>
+                  <span class="right nowrap">${money(h.value, cur)}<br><span class="${dirClass(h.pnl)}">${h.pnl_pct == null ? "확인 불가" : fmtPct(h.pnl_pct)}</span></span></div>`; }).join("")}
+            </div>
+            <p class="muted small">출처 ${esc(d.source)} · ${hhmm(d.fetched_at)} 조회. 본인 확인용이며 외부에 공유하지 마세요.
+              모의 계좌·모의 주문과는 따로예요.</p>`;
+        } catch (err) { $("#hd-body").innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+      };
+      $("#hd-refresh").addEventListener("click", () => load(true));
+      load(false);
+    },
+  },
   journal: {
     title: "매매 일지",
     nav: "orders",
@@ -457,6 +509,7 @@ const TABS = {
     render: () => `
       <div class="mockbar">모의 주문 · 실제 주문은 나가지 않아요</div>
       <a class="btnlink" href="#journal">매매 일지 · 주간 복기 ›</a>
+      <a class="btnlink" href="#holdings">내 실제 보유 (토스, 읽기 전용) ›</a>
       <div class="card" id="approve-card">
         <div class="rule-top"><h2>승인 주문 (모의 모드)</h2><button class="small-btn" id="kill">-</button></div>
         <div id="reqs"><p class="muted small">불러오는 중…</p></div>
@@ -660,6 +713,14 @@ const TABS = {
         <button type="submit">저장</button>
         <p id="os-msg" class="muted small"></p>
       </form>
+      <div class="card" id="toss-card">
+        <h2>토스증권 연결 (조회 전용)</h2>
+        <div class="row"><span>상태</span><span id="t-state" class="muted">확인 중…</span></div>
+        <div class="dl"><button type="button" class="secondary" id="t-retry">지금 다시 연결</button></div>
+        <p class="muted small">PC의 <code>.env</code>에 토스 <b>조회 전용 키</b>(TOSS_CLIENT_ID, TOSS_CLIENT_SECRET)를 넣고 앱을 다시 켜면
+          현재가와 내 실제 보유를 토스에서 읽어요. 토스는 등록한 IP에서만 열려요. 주문은 보내지 않고, 연결이 안 되면 네이버·야후 시세로 동작해요.</p>
+        <p id="t-msg" class="muted small"></p>
+      </div>
       <div class="card" id="push-card">
         <h2>휴대폰 알림</h2>
         <div class="row"><span>이 기기</span><span id="p-state" class="muted">확인 중…</span></div>
@@ -690,6 +751,7 @@ const TABS = {
         showLogin();
       });
       setupPush();
+      setupToss();
       api("/api/order-requests").then((d) => {
         $("#os-wl").value = d.settings.whitelist.join(", ");
         $("#os-n").value = d.settings.max_orders_per_day;
@@ -732,6 +794,28 @@ const TABS = {
     },
   },
 };
+
+// ---- 토스 조회 연결 ----
+function tossStateText(st) {
+  if (!st.configured) return `<span class="muted">꺼짐 (키 없음) · 네이버·야후 시세 사용</span>`;
+  if (st.ok) return `<b>연결됨</b>${st.last_ok_at ? ` · ${hhmm(st.last_ok_at)} 확인` : ""}`;
+  return `<span class="error">연결 안 됨</span> · 공개 시세로 동작${st.retry_in_sec ? ` · ${Math.ceil(st.retry_in_sec / 60)}분 뒤 다시 시도` : ""}`;
+}
+async function setupToss() {
+  const show = async () => {
+    try {
+      const st = await api("/api/toss/status");
+      $("#t-state").innerHTML = tossStateText(st);
+      $("#t-msg").textContent = st.error ? `오류: ${st.error}` : "";
+    } catch (err) { $("#t-state").textContent = err.message; }
+  };
+  $("#t-retry").addEventListener("click", async () => {
+    $("#t-msg").textContent = "연결해 보는 중…";
+    try { await api("/api/toss/retry", { method: "POST" }); } catch (err) { $("#t-msg").textContent = err.message; }
+    show();
+  });
+  show();
+}
 
 // ---- 휴대폰 알림 (웹 푸시) ----
 function b64ToBytes(s) {
