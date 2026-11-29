@@ -10,6 +10,10 @@ data/cache/*
 !data/raw/.gitkeep
 !data/cache/.gitkeep
 
+# 앱 저장 데이터 (관심종목, 신호, 모의 주문, 로그인 서명 값)
+data/app/*
+!data/app/.gitkeep
+
 # 신호/복기 로그, 리포트 (필요 시 별도 백업)
 journal/signals/*
 journal/reviews/*
