@@ -196,6 +196,26 @@ PIN을 5번 틀리면 5분간 잠깁니다.
 | "차단됨" | 휴대폰 설정 → 알림(또는 Chrome 사이트 설정)에서 이 앱 알림 허용 |
 | 테스트 알림이 안 옴 | 휴대폰 방해 금지·집중 모드 확인, 알림을 껐다 다시 켜기. PC 방화벽이 바깥 연결(https)을 막는지 |
 
+## 9. 휴대폰만으로 테스트하기 (GitHub Codespaces, PC 없이)
+
+PC가 없을 때 GitHub 클라우드 컴퓨터에 앱을 잠깐 띄워 휴대폰 브라우저로 확인하는 방법입니다. **테스트용**이며, 여기서 만든 관심종목·기록은 PC 앱과 따로 저장됩니다.
+
+| 순서 | 할 일 |
+|---|---|
+| 1 | 휴대폰 브라우저로 아래 주소 열기 (GitHub 로그인) |
+| 2 | 만들기 화면에서 `APP_PIN` 칸에 앱 PIN(4자리 이상) 입력 → **Create codespace** |
+| 3 | 몇 분 기다리면 화면 아래 터미널에 "앱을 켭니다"가 나옴 |
+| 4 | **포트(Ports)** 탭 → 8000 줄의 지구본 아이콘(브라우저에서 열기) → 새 탭에서 PIN 로그인 |
+| 5 | 다 쓰면 github.com/codespaces 에서 해당 codespace **Delete** |
+
+- 주소: `https://codespaces.new/respectger/stock_trading?ref=claude/project-thread-lqijxb` (PR 병합 후에는 `?ref=` 없이)
+- PIN 칸을 비워 두었으면 터미널에 `bash scripts/codespace_start.sh` 를 입력하고 PIN을 넣으세요. PIN은 GitHub 비밀 값이나 codespace 안 `.env` 에만 있고 저장소에 올라가지 않습니다.
+- 포트는 기본이 **비공개**라 내 GitHub 계정으로 로그인한 브라우저만 열 수 있어요. 공개(Public)로 바꾸지 마세요.
+- 30분 동안 쓰지 않으면 codespace가 멈추고 앱도 꺼져요. 다시 열면 터미널에서 자동으로 켜집니다 (안 켜지면 `bash scripts/codespace_start.sh`).
+- 무료 사용량이 있습니다 (개인 계정 월 120 코어시간, 2코어 기준 약 60시간). 확인: github.com/settings/billing
+- 시세는 실제 공개 데이터를 씁니다. 토스 조회는 허용 IP가 아니라 여기선 안 됩니다.
+- 휴대폰 알림: 안드로이드 Chrome은 이 주소로도 켤 수 있어요. 아이폰 홈 화면 앱은 GitHub 로그인이 풀려 잘 안 될 수 있어, 아이폰 알림은 PC+Tailscale로 확인하세요.
+
 ## 개발용
 
 ```

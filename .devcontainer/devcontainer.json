@@ -1,0 +1,16 @@
+{
+  // GitHub Codespaces: 휴대폰 브라우저만으로 앱을 띄워 테스트하는 설정 (docs/RUN.md 9절)
+  "name": "stock_trading (테스트용)",
+  "image": "mcr.microsoft.com/devcontainers/python:3.11",
+  "hostRequirements": { "cpus": 2 },
+  "postCreateCommand": "pip install --no-cache-dir -r requirements.txt",
+  "postAttachCommand": "bash scripts/codespace_start.sh",
+  "forwardPorts": [8000],
+  "portsAttributes": {
+    "8000": { "label": "주식 앱", "onAutoForward": "openBrowser" }
+  },
+  // 만들 때 화면에서 PIN을 넣을 수 있게 안내한다. 값은 GitHub 비밀 값으로만 보관되고 저장소에 남지 않는다.
+  "secrets": {
+    "APP_PIN": { "description": "앱 로그인 PIN (숫자 4자리 이상)" }
+  }
+}
