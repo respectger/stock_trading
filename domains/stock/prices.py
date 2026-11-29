@@ -22,7 +22,14 @@ from domains.stock.market import KST
 MIN_FORCE_SECONDS = 60
 HISTORY_DAYS = 270  # 약 9개월: 2단계 신호(이동평균 60일, RSI, 거래량 평균)에 충분한 길이
 SOURCES = {"KR": "FinanceDataReader (네이버 금융)", "US": "yfinance (Yahoo Finance)",
-           "FX": "yfinance (Yahoo Finance, USD/KRW)"}
+           "FX": "yfinance (Yahoo Finance, USD/KRW)", "IDX": "FinanceDataReader·yfinance (지수)"}
+# 지수: 브리핑용. (화면 이름, 받는 곳, 받는 코드, 출처 표기)
+INDEXES = {
+    "KS11": ("코스피", "fdr", "KS11", "FinanceDataReader (KRX 지수)"),
+    "KQ11": ("코스닥", "fdr", "KQ11", "FinanceDataReader (KRX 지수)"),
+    "GSPC": ("S&P 500", "yf", "^GSPC", "yfinance (Yahoo Finance)"),
+    "IXIC": ("나스닥 종합", "yf", "^IXIC", "yfinance (Yahoo Finance)"),
+}
 FX_KEY = ("USDKRW", "FX")  # 모의 주문 원화 환산용 환율
 
 Bar = dict  # {"date": "YYYY-MM-DD", "open", "high", "low", "close", "volume"}
@@ -76,6 +83,14 @@ class PublicProvider:
         elif market == "FX":
             import yfinance as yf
             df = yf.Ticker("KRW=X").history(start=start, interval="1d", auto_adjust=False)
+        elif market == "IDX":
+            _, how, code, _ = INDEXES[ticker]
+            if how == "fdr":
+                import FinanceDataReader as fdr
+                df = fdr.DataReader(code, start)
+            else:
+                import yfinance as yf
+                df = yf.Ticker(code).history(start=start, interval="1d", auto_adjust=False)
         else:
             import yfinance as yf
             df = yf.Ticker(ticker).history(start=start, interval="1d", auto_adjust=False)
