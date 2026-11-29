@@ -98,7 +98,11 @@ class PublicProvider:
 
     def name(self, ticker: str, market: str) -> str | None:
         if market == "KR":
-            return self._kr_names().get(ticker)
+            try:
+                hit = self._kr_names().get(ticker)
+            except Exception:          # KRX 목록 서버가 막히는 때가 있음 (Access Denied)
+                hit = None
+            return hit or self._naver_name(ticker)
         import yfinance as yf
         info = yf.Ticker(ticker).get_info() or {}
         return info.get("shortName") or info.get("longName")
@@ -111,10 +115,30 @@ class PublicProvider:
             if cached and cached.get("date") == today:
                 return cached["names"]
             import FinanceDataReader as fdr
-            df = fdr.StockListing("KRX")
+            try:
+                df = fdr.StockListing("KRX")
+            except Exception:
+                if cached:                 # 오늘 못 받으면 이전 목록이라도 쓴다
+                    return cached["names"]
+                raise
             names = {str(r["Code"]): str(r["Name"]) for _, r in df.iterrows()}
             self.cache.write("krx_names", {"date": today, "names": names})
             return names
+
+
+    @staticmethod
+    def _naver_name(ticker: str) -> str | None:
+        """KRX 목록을 못 받을 때 대신 쓰는 네이버 증권 종목 정보 (이름만)."""
+        try:
+            import requests
+            r = requests.get(f"https://m.stock.naver.com/api/stock/{ticker}/basic", timeout=5,
+                             headers={"User-Agent": "Mozilla/5.0"})
+            if r.ok:
+                name = (r.json() or {}).get("stockName")
+                return str(name) if name else None
+        except Exception:
+            pass
+        return None
 
 
 def quote_from_bars(bars: list[Bar]) -> dict | None:
