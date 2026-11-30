@@ -18,6 +18,7 @@ from typing import Callable, Protocol
 
 from core.store import Store
 from domains.stock.market import KST
+from domains.stock.toss_live import short_error
 
 MIN_FORCE_SECONDS = 60
 HISTORY_DAYS = 270  # 약 9개월: 2단계 신호(이동평균 60일, RSI, 거래량 평균)에 충분한 길이
@@ -59,25 +60,9 @@ def _text(v) -> str | None:
 _SECTOR_KEY = ("industryname", "industrycodename", "upjongname", "sectorname", "wicsname", "industrytypename")
 
 
-def _find_sector(obj, depth: int = 0) -> str | None:
+def _find_sector(obj) -> str | None:
     """JSON 안에서 업종 이름 키를 찾는다 (응답 모양이 조금 바뀌어도 견디게)."""
-    if depth > 6:
-        return None
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if isinstance(v, str) and k.lower() in _SECTOR_KEY and v.strip():
-                return v.strip()
-        for v in obj.values():
-            hit = _find_sector(v, depth + 1)
-            if hit:
-                return hit
-    elif isinstance(obj, list):
-        for v in obj[:50]:
-            hit = _find_sector(v, depth + 1)
-            if hit:
-                return hit
-    return None
-
+    return _find_key(obj, _SECTOR_KEY, strings_only=True)
 
 def sec_user_agent() -> str | None:
     """SEC 요청 User-Agent (SEC는 연락처를 요구). .env SEC_CONTACT_EMAIL 우선, 없으면 SEC_USER_AGENT."""
@@ -89,6 +74,21 @@ def sec_user_agent() -> str | None:
     if ua and "@" in ua and "example.com" not in ua:
         return ua
     return None
+
+
+def _dart_call(fn):
+    """.env의 DART 키로 fn(key)을 부른다. 키가 없으면 KeyError.
+    연결 오류 문장에는 요청 주소(키 포함)가 들어가므로 오류 종류와 HTTP 코드만 남긴다."""
+    import requests
+    from core.config import get_secret
+    key = get_secret("DART_API_KEY")
+    if not key:
+        raise KeyError("DART_API_KEY 없음 (.env에 넣으면 켜져요)")
+    try:
+        return fn(key)
+    except requests.RequestException as exc:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+        raise ValueError(f"DART 연결 실패 ({type(exc).__name__}{f' HTTP {code}' if code else ''})") from None
 
 
 def _dart_error(r) -> str:
@@ -122,25 +122,26 @@ def _naver_kr_by_marcap(pages: int = 2) -> dict[str, float]:
     return out
 
 
-def _find_key(obj, key: str, depth: int = 0):
-    """JSON 안에서 key(소문자 비교)의 첫 문자열/숫자 값을 찾는다."""
+def _find_key(obj, keys, depth: int = 0, strings_only: bool = False):
+    """JSON 안에서 keys(소문자 비교, 하나 또는 여럿) 중 첫 값(글자, 또는 숫자)을 찾는다."""
+    keys = (keys,) if isinstance(keys, str) else keys
     if depth > 6:
         return None
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k.lower() == key and isinstance(v, (str, int)) and str(v).strip():
+            ok = isinstance(v, str) or (not strings_only and isinstance(v, int))
+            if ok and k.lower() in keys and str(v).strip():
                 return str(v).strip()
-        for v in obj.values():
-            hit = _find_key(v, key, depth + 1)
-            if hit:
-                return hit
+        children = obj.values()
     elif isinstance(obj, list):
-        for v in obj[:50]:
-            hit = _find_key(v, key, depth + 1)
-            if hit:
-                return hit
+        children = obj[:50]
+    else:
+        return None
+    for v in children:
+        hit = _find_key(v, keys, depth + 1, strings_only)
+        if hit:
+            return hit
     return None
-
 
 def _naver_industry_name(code: str) -> str | None:
     """네이버 업종 번호 → 업종 이름 (모바일 업종 API, 안 되면 업종 페이지 제목)."""
@@ -393,19 +394,8 @@ class PublicProvider:
 
     def disclosures(self, ticker: str, market: str, days: int = 90) -> dict:
         """최근 공시 목록 (공통 모양). 키가 없으면 KeyError('키 없음 ...')."""
-        import requests
-        from core.config import get_secret
-        from domains.stock import disclosures as ds
         if market == "KR":
-            key = get_secret("DART_API_KEY")
-            if not key:
-                raise KeyError("DART_API_KEY 없음 (.env에 넣으면 켜져요)")
-            try:
-                return self._dart_list(ticker, key, days)
-            except requests.RequestException as exc:
-                # 오류 문장에 요청 주소(키 포함)가 들어가므로 종류만 남긴다
-                code = getattr(getattr(exc, "response", None), "status_code", None)
-                raise ValueError(f"DART 연결 실패 ({type(exc).__name__}{f' HTTP {code}' if code else ''})") from None
+            return _dart_call(lambda key: self._dart_list(ticker, key, days))
         return self._sec_list(ticker, days)
 
     def _dart_list(self, ticker: str, key: str, days: int) -> dict:
@@ -452,16 +442,7 @@ class PublicProvider:
                 raise ValueError("yfinance 종목 정보가 비어 있어요")
             return {"summary": fd.summarize_us(info), "period": "최근 12개월·최근 분기 (yfinance 기준)",
                     "source": fd.SOURCE["US"]}
-        import requests
-        from core.config import get_secret
-        key = get_secret("DART_API_KEY")
-        if not key:
-            raise KeyError("DART_API_KEY 없음 (.env에 넣으면 켜져요)")
-        try:
-            return self._dart_fundamentals(ticker, key)
-        except requests.RequestException as exc:
-            code = getattr(getattr(exc, "response", None), "status_code", None)
-            raise ValueError(f"DART 연결 실패 ({type(exc).__name__}{f' HTTP {code}' if code else ''})") from None
+        return _dart_call(lambda key: self._dart_fundamentals(ticker, key))
 
     def _dart_fundamentals(self, ticker: str, key: str) -> dict:
         import requests
@@ -715,7 +696,7 @@ class PriceService:
                 if not bars:
                     raise ValueError("받은 가격 데이터가 비어 있어요 (종목코드 확인).")
             except Exception as exc:  # 인터넷·출처 오류: 이전 값이 있으면 '오래된 값'으로 표시
-                msg = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+                msg = short_error(exc)
                 if cached:
                     return self._result(cached, stale=True, error=msg)
                 return {"ok": False, "error": msg, "source": SOURCES[market]}
@@ -769,7 +750,7 @@ class PriceService:
             except Exception as exc:
                 if cached:
                     return {**cached, "stale": True}
-                msg = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+                msg = short_error(exc)
                 raise ValueError(f"과거 데이터를 가져오지 못했어요: {msg}")
             now = self.clock()
             entry = {"bars": bars, "source": SOURCES[market], "stale": False,
