@@ -402,3 +402,7 @@ PC가 없을 때 GitHub 클라우드 컴퓨터에 앱을 잠깐 띄워 휴대폰
 python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
+
+코드 구조 그래프 (Graphify, 코드만 로컬 분석, 외부 전송 없음): `graphify update domains` → `domains/graphify-out/GRAPH_REPORT.md`. 결과 폴더는 커밋하지 않아요 (.gitignore). `data/`·`journal/`·`reports/`·`.env`는 그래프 대상에 넣지 않아요.
+
+코드 줄이기 (Ponytail): 새 기능 뒤에 `/ponytail-review`로 중복·불필요한 코드를 점검해요. 외부 출처 호출은 `routes.cached_fetch`(성공·실패 캐시, 키 없음 안내) 하나로 처리해요.

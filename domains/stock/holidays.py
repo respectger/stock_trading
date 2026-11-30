@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, time
 from functools import lru_cache
 
 SOURCE = "exchange_calendars (KRX·NYSE 달력)"

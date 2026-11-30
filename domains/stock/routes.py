@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from domains.stock.prices import INDEXES
 from domains.stock.order_service import OrderBlocked, OrderService
 from domains.stock.prices import FX_KEY, SOURCES, PriceService, PublicProvider
-from domains.stock.toss_live import TossLive
+from domains.stock.toss_live import TossLive, short_error
 from domains.stock.autotrade import AutoTrader
 from domains.stock.signals import SignalService
 from core.notify import PushService
@@ -329,110 +329,85 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 "disclosures": disclosures_for(it["ticker"], it["market"]),
                 "fundamentals": fundamentals_for(it["ticker"], it["market"])}
 
-    def flows_for(ticker: str, market: str) -> dict:
-        """외국인·기관 순매수 (국내만). 1시간 캐시. 실패하면 이전 값 또는 '확인 불가'."""
-        if market != "KR":
-            return {"ok": False, "text": "해당 없음 (미국 종목은 공개 수급 출처가 없어요)", "source": None}
-        fn = getattr(prices.provider, "flows", None)
-        if fn is None:
-            return {"ok": False, "text": "수급 확인 불가 (제공자 미지원)", "source": None}
-        key = f"flows_{market}_{ticker}"
-        cached = cache.read(key, None)
-        now = time.time()
-        if cached and now - cached["ts"] < 3600:
-            return cached["out"]
-        try:
-            days = flows_mod.parse(fn(ticker, market))
-            summ = flows_mod.summarize(days)
-            if not summ:
-                raise ValueError("받은 수급 데이터에서 외국인·기관 값을 찾지 못했어요")
-            out = {"ok": True, "summary": summ, "text": flows_mod.describe(summ), "source": flows_mod.SOURCE,
-                   "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
-        except Exception as exc:
-            msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
-            if cached:
-                return {**cached["out"], "stale": True, "error": msg}
-            return {"ok": False, "text": f"수급 확인 불가 ({msg})", "source": flows_mod.SOURCE}
-        cache.write(key, {"ts": now, "out": out})
-        return out
-
-    def disclosures_for(ticker: str, market: str, style: str = "swing") -> dict:
-        """최근 90일 공시 + 실적 일정 (DART / SEC EDGAR). 1시간 캐시. 키 없으면 '확인 불가'."""
-        fn = getattr(prices.provider, "disclosures", None)
-        if fn is None:
-            return {"ok": False, "text": "공시 확인 불가 (제공자 미지원)", "source": None}
-        key = f"disc_{market}_{ticker}"
-        cached = cache.read(key, None)
-        now = time.time()
-        today = now_fn().astimezone(mk.KST).date()
-        failed = cache.read(f"{key}_fail", None)
-        if cached and now - cached["ts"] < 3600:
-            out = cached["out"]
-        elif failed and now - failed["ts"] < 600 and not cached:   # 실패 직후 10분은 다시 묻지 않음 (화면 느려짐 방지)
-            return failed["out"]
-        else:
-            try:
-                got = fn(ticker, market)
-                ed = None
-                efn = getattr(prices.provider, "earnings_date", None)
-                if efn is not None:
-                    try:
-                        ed = efn(ticker, market)
-                    except Exception:
-                        ed = None
-                out = {"ok": True, "items": (got.get("items") or [])[:30], "source": got.get("source"),
-                       "note": got.get("note"), "earnings_date": ed,
-                       "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
-            except KeyError as exc:
-                return {"ok": False, "missing_key": True, "source": disc_mod.SOURCE.get(market),
-                        "text": f"공시 확인 불가 ({str(exc).strip(chr(39))})"}
-            except Exception as exc:
-                msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
-                if cached:
-                    out = {**cached["out"], "stale": True, "error": msg}
-                    cache.write(key, {"ts": now - 3000, "out": cached["out"]})   # 10분 뒤 다시 시도
-                else:
-                    fail = {"ok": False, "text": f"공시 확인 불가 ({msg})", "source": disc_mod.SOURCE.get(market)}
-                    cache.write(f"{key}_fail", {"ts": now, "out": fail})
-                    return fail
-            else:
-                cache.write(key, {"ts": now, "out": out})
-        a = disc_mod.assess(out["items"], today, earnings_date=out.get("earnings_date"), style=style)
-        return {**out, "assess": a, "text": disc_mod.describe(a)}
-
-    def fundamentals_for(ticker: str, market: str, fetch: bool = True) -> dict:
-        """재무·밸류. 하루 캐시, 실패는 10분 캐시. 키 없으면 '확인 불가'."""
-        fn = getattr(prices.provider, "fundamentals", None)
-        if fn is None:
-            return {"ok": False, "text": "재무 확인 불가 (제공자 미지원)", "source": None}
-        key = f"fund_{market}_{ticker}"
+    def cached_fetch(key: str, label: str, source: str | None, ttl: int, build, fetch: bool = True) -> dict:
+        """외부 출처 공통: 성공 ttl초 캐시, 실패 10분 캐시(화면이 느려지지 않게), 실패하면 이전 값 또는 '확인 불가'.
+        build()는 결과 dict를 돌려주거나, 키가 없으면 KeyError, 그 밖의 실패는 예외를 낸다."""
         now = time.time()
         cached = cache.read(key, None)
-        if cached and now - cached["ts"] < 86400:
+        if cached and now - cached["ts"] < ttl:
             return cached["out"]
         if not fetch:      # 스크리닝처럼 여러 종목을 한꺼번에 볼 땐 받아 둔 값만 쓴다
             return ({**cached["out"], "stale": True} if cached else
-                    {"ok": False, "text": "재무 아직 안 받음 (종목 화면을 열면 받아요)", "source": fund_mod.SOURCE.get(market)})
+                    {"ok": False, "text": f"{label} 아직 안 받음 (종목 화면을 열면 받아요)", "source": source})
         failed = cache.read(f"{key}_fail", None)
         if failed and now - failed["ts"] < 600:
-            return cached["out"] if cached else failed["out"]
+            return {**cached["out"], "stale": True} if cached else failed["out"]
         try:
-            got = fn(ticker, market)
-            summ = got["summary"]
-            a = fund_mod.assess(summ)
-            out = {"ok": True, "summary": summ, "assess": a, "text": fund_mod.describe(summ, a),
-                   "period": got.get("period"), "source": got.get("source"),
-                   "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+            out = {"ok": True, **build(), "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
         except KeyError as exc:
-            return {"ok": False, "missing_key": True, "source": fund_mod.SOURCE.get(market),
-                    "text": f"재무 확인 불가 ({str(exc).strip(chr(39))})"}
+            return {"ok": False, "missing_key": True, "source": source,
+                    "text": f"{label} 확인 불가 ({str(exc).strip(chr(39))})"}
         except Exception as exc:
-            msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
-            fail = {"ok": False, "text": f"재무 확인 불가 ({msg})", "source": fund_mod.SOURCE.get(market)}
+            msg = short_error(exc)
+            fail = {"ok": False, "text": f"{label} 확인 불가 ({msg})", "source": source}
             cache.write(f"{key}_fail", {"ts": now, "out": fail})
             return {**cached["out"], "stale": True, "error": msg} if cached else fail
         cache.write(key, {"ts": now, "out": out})
         return out
+
+    def unsupported(label: str) -> dict:
+        return {"ok": False, "text": f"{label} 확인 불가 (제공자 미지원)", "source": None}
+
+    def flows_for(ticker: str, market: str) -> dict:
+        """외국인·기관 순매수 (국내만). 1시간 캐시."""
+        if market != "KR":
+            return {"ok": False, "text": "해당 없음 (미국 종목은 공개 수급 출처가 없어요)", "source": None}
+        fn = getattr(prices.provider, "flows", None)
+        if fn is None:
+            return unsupported("수급")
+
+        def build():
+            summ = flows_mod.summarize(flows_mod.parse(fn(ticker, market)))
+            if not summ:
+                raise ValueError("받은 수급 데이터에서 외국인·기관 값을 찾지 못했어요")
+            return {"summary": summ, "text": flows_mod.describe(summ), "source": flows_mod.SOURCE}
+        return cached_fetch(f"flows_{market}_{ticker}", "수급", flows_mod.SOURCE, 3600, build)
+
+    def disclosures_for(ticker: str, market: str, style: str = "swing") -> dict:
+        """최근 90일 공시 + 실적 일정 (DART / SEC EDGAR). 1시간 캐시. 판단(assess)은 스타일마다 새로."""
+        fn = getattr(prices.provider, "disclosures", None)
+        if fn is None:
+            return unsupported("공시")
+        efn = getattr(prices.provider, "earnings_date", None)
+
+        def build():
+            got = fn(ticker, market)
+            try:
+                ed = efn(ticker, market) if efn else None
+            except Exception:
+                ed = None
+            return {"items": (got.get("items") or [])[:30], "source": got.get("source"), "note": got.get("note"),
+                    "earnings_date": ed}
+        out = cached_fetch(f"disc_{market}_{ticker}", "공시", disc_mod.SOURCE.get(market), 3600, build)
+        if not out["ok"]:
+            return out
+        a = disc_mod.assess(out["items"], now_fn().astimezone(mk.KST).date(),
+                            earnings_date=out.get("earnings_date"), style=style)
+        return {**out, "assess": a, "text": disc_mod.describe(a)}
+
+    def fundamentals_for(ticker: str, market: str, fetch: bool = True) -> dict:
+        """재무·밸류. 하루 캐시."""
+        fn = getattr(prices.provider, "fundamentals", None)
+        if fn is None:
+            return unsupported("재무")
+
+        def build():
+            got = fn(ticker, market)
+            summ = got["summary"]
+            a = fund_mod.assess(summ)
+            return {"summary": summ, "assess": a, "text": fund_mod.describe(summ, a), "period": got.get("period"),
+                    "source": got.get("source")}
+        return cached_fetch(f"fund_{market}_{ticker}", "재무", fund_mod.SOURCE.get(market), 86400, build, fetch)
 
     macro_lock = threading.Lock()
     macro_busy = threading.Event()
@@ -1414,7 +1389,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         try:
             uni = uni_fn(m)
         except Exception as exc:
-            msg = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+            msg = short_error(exc)
             raise HTTPException(502, f"종목 목록을 가져오지 못했어요: {msg}")
         d = scr.DEFAULTS[m]
         min_amount = body.min_amount or d["min_amount"]

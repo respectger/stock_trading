@@ -28,9 +28,9 @@ def toss_symbol(ticker: str, market: str) -> str:
     return ticker.replace("-", ".") if market == "US" else ticker
 
 
-def _short_error(exc: Exception) -> str:
-    s = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
-    return s
+def short_error(exc: Exception) -> str:
+    """오류 첫 줄만 짧게 (화면·기록용)."""
+    return str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
 
 
 def _num(v, cur: str | None = None) -> float | None:
@@ -152,7 +152,7 @@ class TossLive:
         return bool(self.last_error) and self.clock() - self.error_ts < COOLDOWN
 
     def _fail(self, exc: Exception) -> None:
-        self.last_error = _short_error(exc)
+        self.last_error = short_error(exc)
         self.error_ts = self.clock()
 
     def _ok(self) -> None:
