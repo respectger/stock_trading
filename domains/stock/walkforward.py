@@ -217,7 +217,7 @@ def markdown(report: dict) -> str:
                   f"규칙: {r['rule_text']} → 다음 날 시가 진입. 기본 손절 -{r['base']['stop_pct']}% / "
                   f"목표 +{r['base']['target_pct']}% / 최대 {r['base']['max_days']}거래일. "
                   f"시험한 주변값 조합 {r['combos_tested']}개.", "",
-                  "| 구간 | 시험 기간 | 고른 손절/목표 | 거래 | 평균 수익 | 그냥 보유 | 평균 MDD | 평균 Sharpe | 승률 | 손익비 |",
+                  "| 구간 | 시험 기간 (끝 날짜 제외) | 고른 손절/목표 | 거래 | 평균 수익 | 그냥 보유 | 평균 MDD | 평균 Sharpe | 승률 | 손익비 |",
                   "|---|---|---|---|---|---|---|---|---|---|"]
         for i, f in enumerate(r["folds"] + [r["oos"]]):
             x, c = f["result"], f["chosen"]

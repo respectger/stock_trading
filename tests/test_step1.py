@@ -158,3 +158,18 @@ def test_frame_to_bars_handles_library_formats():
                           "Adj Close": [1, 2], "Volume": [5, 6]}, index=idx)
     bars = _frame_to_bars(yf_df)
     assert len(bars) == 1 and bars[0]["date"] == "2026-11-27" and bars[0]["close"] == 230.5
+
+
+def test_frame_to_bars_zero_ohl_on_halt_days_become_empty():
+    """거래정지일처럼 시가·고가·저가가 0으로 오면 비워 두고, 백테스트가 0원에 청산하지 않는다."""
+    import pandas as pd
+    from domains.stock import backtest as bt
+    from domains.stock.prices import _frame_to_bars
+    df = pd.DataFrame({"Open": [100, 100, 0, 100], "High": [100, 100, 0, 100], "Low": [100, 100, 0, 100],
+                       "Close": [100, 100, 100, 100], "Volume": [1, 1, 0, 1]},
+                      index=pd.to_datetime(["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27"]))
+    bars = _frame_to_bars(df)
+    assert bars[2]["open"] is None and bars[2]["high"] is None and bars[2]["low"] is None
+    r = bt.simulate(bars, [True, False, False, False], 0, 4, stop_pct=5, target_pct=10, max_days=20,
+                    fee_pct=0, sell_tax_pct=0, slip_pct=0)
+    assert all(t["exit"] > 0 for t in r["trades"]) and "손절(갭)" not in [t["reason"] for t in r["trades"]]
