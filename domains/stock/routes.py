@@ -227,10 +227,10 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     signals = SignalService(store, Store(journal_dir or ROOT / "journal" / "signals"), prices,
                             on_events=notify)
     app.state.signals = signals
-    book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"))
+    book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"), now=clock)
     app.state.book = book
     orders_svc = OrderService(store, Store(orders_dir or ROOT / "journal" / "orders"), book,
-                              verify_pin=lambda pin: app.state.auth.check_pin(pin))
+                              verify_pin=lambda pin: app.state.auth.check_pin(pin), now=clock)
     app.state.order_service = orders_svc
     router = APIRouter(prefix="/api")
 

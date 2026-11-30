@@ -74,9 +74,10 @@ def ledger(orders: list[dict], capital_krw: float) -> dict:
 
 
 class MockBook:
-    def __init__(self, store: Store, audit: Store):
+    def __init__(self, store: Store, audit: Store, now=None):
         self.store = store
         self.audit = audit
+        self.now = now  # 시계 주입 (테스트·화면과 같은 기준 시각). None이면 실제 시각
         self._lock = threading.Lock()
 
     def settings(self) -> dict:
@@ -87,6 +88,9 @@ class MockBook:
             "tax_pct_kr_sell": float(s.get("tax_pct_kr_sell", 0.0)),
             "fee_pct_us": float(s.get("fee_pct_us", 0.0)),
         }
+
+    def _stamp(self) -> str:
+        return self.now().astimezone(KST).isoformat(timespec="seconds") if self.now else _now()
 
     def orders(self) -> list[dict]:
         return self.store.read("mock_orders", []) or []
@@ -103,7 +107,7 @@ class MockBook:
             raise OrderError("환율을 가져오지 못해 미국 주식 모의 주문을 기록할 수 없어요.")
         cost_local = costs(market, side, qty * price, self.settings())
         return {
-            "id": secrets.token_hex(4), "at": _now(), "ticker": ticker, "market": market, "name": name,
+            "id": secrets.token_hex(4), "at": self._stamp(), "ticker": ticker, "market": market, "name": name,
             "side": side, "qty": qty, "price": float(price), "currency": MARKETS[market]["currency"],
             "fx": float(fx), "fx_source": fx_source, "fx_at": fx_at,
             "price_source": price_source, "price_at": price_at,
@@ -148,7 +152,7 @@ class MockBook:
             if target["voided"]:
                 return target
             target["voided"] = True
-            target["voided_at"] = _now()
+            target["voided_at"] = self._stamp()
             ledger(orders, self.settings()["mock_capital_krw"])  # 취소하면 앞뒤가 안 맞는 경우 막음
             self.store.write("mock_orders", orders)
             self.audit.append_jsonl(target["voided_at"][:10],

@@ -32,3 +32,6 @@ __pycache__/
 # OS/기타
 .DS_Store
 *.log
+
+# Graphify 출력 (코드 지식 그래프, 로컬 전용)
+graphify-out/
