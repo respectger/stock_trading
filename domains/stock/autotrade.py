@@ -89,7 +89,7 @@ class AutoTrader:
         if not eq:
             raise OrderBlocked("계좌 평가액을 확인하지 못해 자동 모드를 켜지 않아요.")
         if acc.get("month_loss_krw", 0) >= eq * risk.LIMITS["monthly_loss_pct"] / 100:
-            raise OrderBlocked(f"이번 달 실현 손실 {acc['month_loss_krw']:,.0f}원이 월간 한도 6%에 도달해 "
+            raise OrderBlocked(f"이번 달 손실 {acc['month_loss_krw']:,.0f}원이 월간 한도 6%에 도달해 "
                                "다음 달까지 자동 모드를 켤 수 없어요 (전략 점검 모드).")
 
     def update_settings(self, max_auto_buys_per_day: int, entry_window_min: int, max_gap_pct: float) -> dict:
@@ -258,7 +258,8 @@ class AutoTrader:
                 acc = self.account()
                 eq = acc.get("equity_krw")
                 if eq and acc.get("month_loss_krw", 0) >= eq * risk.LIMITS["monthly_loss_pct"] / 100:
-                    self._downgrade(f"이번 달 실현 손실 {acc['month_loss_krw']:,.0f}원이 월간 한도 6%에 도달했어요.")
+                    self._downgrade(f"이번 달 손실 {acc['month_loss_krw']:,.0f}원({acc.get('loss_basis', '실현')})이 "
+                                    "월간 한도 6%에 도달했어요.")
                     return {"ran": False, "reason": "월간 손실 한도 도달로 자동 모드 꺼짐"}
             except Exception as exc:
                 errors += 1

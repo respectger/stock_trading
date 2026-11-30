@@ -608,7 +608,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         if snap["equity_krw"] is None:
             raise HTTPException(400, f"현재가를 못 가져온 보유 종목이 있어 계산할 수 없어요: {', '.join(snap['unpriced'])}")
         row = next((r for r in snap["rows"] if (r["ticker"], r["market"]) == (ticker, market)), None)
-        today = datetime.now(mk.KST).date().isoformat()
+        today = now_fn().astimezone(mk.KST).date().isoformat()
         my_sector = sectors.name(ticker, market)
         sec_krw, unknown = 0.0, 0
         if my_sector:
@@ -623,7 +623,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             position_krw=row["mv_krw"] if row else 0.0, holdings=len(snap["rows"]), holds_this=row is not None,
             realized_today_krw=sum(v for at, v in led["realized_events"] if at[:10] == today),
             realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]),
-            sector=my_sector, sector_krw=sec_krw, sector_unknown=unknown)
+            sector=my_sector, sector_krw=sec_krw, sector_unknown=unknown,
+            **start_equities(today, fx_rate))
         if market == "KR":
             buy_c, sell_c = st["fee_pct_kr"], st["fee_pct_kr"] + st["tax_pct_kr_sell"]
         else:
@@ -1257,16 +1258,37 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 "note": "읽기 전용이에요. 모의 계좌·모의 주문과는 따로이며, 이 화면에서 주문은 나가지 않아요."}
 
     # ---- 모의 자동매매 (CLAUDE.md v0.4 12절 1단계) ----
+    def close_before(ticker: str, market: str, cutoff: str) -> float | None:
+        done = [b for b in prices.bars(ticker, market) if b["date"] < cutoff and b.get("close")]
+        return done[-1]["close"] if done else None
+
+    def start_equities(today: str, fx_rate: float | None) -> dict:
+        """오늘·이번 달 시작 평가 총액 (손실 한도에 평가손실을 넣기 위함). 모르면 None."""
+        st, orders = book.settings(), book.orders()
+        out = {}
+        for key, cutoff in (("day_start_equity_krw", today), ("month_start_equity_krw", today[:8] + "01")):
+            try:
+                out[key] = mock.start_equity(orders, st["mock_capital_krw"], cutoff, close_before, fx_rate)
+            except Exception:
+                out[key] = None
+        return out
+
     def account_state() -> dict:
         st = book.settings()
         led = mock.ledger(book.orders(), st["mock_capital_krw"])
         keys = set(led["positions"])
         need_fx = any(m == "US" for _, m in keys)
-        snap = mock.snapshot(led, marks_for(keys), fx_now()["rate"] if need_fx else 1.0)
+        fx_rate = fx_now()["rate"] if need_fx else 1.0
+        snap = mock.snapshot(led, marks_for(keys), fx_rate)
         today = now_fn().astimezone(mk.KST).date().isoformat()
-        day = sum(v for at, v in led["realized_events"] if at[:10] == today)
-        month = sum(v for at, v in led["realized_events"] if at[:7] == today[:7])
-        return {"equity_krw": snap["equity_krw"], "day_loss_krw": -min(0.0, day), "month_loss_krw": -min(0.0, month)}
+        acc = risk.Account(equity_krw=snap["equity_krw"], cash_krw=snap["cash_krw"], position_krw=0.0, holdings=0,
+                           holds_this=False,
+                           realized_today_krw=sum(v for at, v in led["realized_events"] if at[:10] == today),
+                           realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]),
+                           **start_equities(today, fx_rate))
+        ls = risk.losses(acc)
+        return {"equity_krw": snap["equity_krw"], "day_loss_krw": ls["day"]["loss_krw"],
+                "month_loss_krw": ls["month"]["loss_krw"], "loss_basis": ls["month"]["basis"]}
 
     def auto_build(ticker: str, market: str, side: str, qty: int, price: float, q: dict) -> dict:
         fx = {"rate": 1.0} if market == "KR" else fx_now()
