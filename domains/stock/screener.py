@@ -45,6 +45,11 @@ def filter_universe(rows: list[dict], market: str, min_amount: float, min_price:
                 out["preferred"] += 1
                 continue
         if amount is None or close is None:
+            # 장중엔 목록에 오늘 거래대금·종가가 비어 오는 경우가 있다 → 시가총액 순으로 대신 고르고
+            # 주가·20일 평균 거래대금은 일봉으로 다시 확인한다 (routes.screen)
+            if r.get("marcap"):
+                kept.append({**r, "rank_by": "marcap"})
+                continue
             out["no_data"] += 1
             continue
         if close < min_price:
@@ -54,7 +59,8 @@ def filter_universe(rows: list[dict], market: str, min_amount: float, min_price:
             out["low_amount"] += 1
             continue
         kept.append(r)
-    kept.sort(key=lambda r: -r["amount"])
+    # 거래대금이 있는 종목 먼저(큰 순), 없는 종목은 시가총액 큰 순으로 뒤에
+    kept.sort(key=lambda r: (r.get("rank_by") == "marcap", -(r.get("marcap") or 0) if r.get("rank_by") else -r["amount"]))
     return kept, out
 
 

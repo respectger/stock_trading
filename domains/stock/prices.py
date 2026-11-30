@@ -279,6 +279,14 @@ class PublicProvider:
                     return {**cached, "stale": True}
                 raise
             out = {**out, "date": today, "fetched_at": datetime.now(KST).isoformat(timespec="seconds")}
+            rows = out.get("rows") or []
+            missing = sum(1 for r in rows if r.get("amount") is None) / max(1, len(rows))
+            if missing > 0.5:
+                # 장중엔 거래대금이 비어 오기도 한다: 좋은 이전 목록이 있으면 그걸 쓰고, 덮어쓰지 않는다
+                if cached and not cached.get("partial"):
+                    return {**cached, "stale": True}
+                return {**out, "partial": True,
+                        "source": out["source"] + " · 거래대금 비어 있음(장중) → 시가총액 순으로 대신 고름"}
             self.cache.write(key, out)
             return out
 

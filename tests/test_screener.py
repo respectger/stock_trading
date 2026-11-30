@@ -108,3 +108,12 @@ def test_screen_api(tmp_path, monkeypatch):
 
 def test_prefilter_amount_intraday():
     assert scr.prefilter_amount(5e9, False) == 5e9 and scr.prefilter_amount(5e9, True) == 2.5e8
+
+
+def test_filter_universe_missing_amount_uses_marcap():
+    rows = [{"ticker": "000100", "name": "A", "close": None, "amount": None, "marcap": 5e12, "market": "KR"},
+            {"ticker": "000200", "name": "B", "close": None, "amount": None, "marcap": 9e12, "market": "KR"},
+            {"ticker": "000300", "name": "C", "close": 20_000, "amount": 6e9, "market": "KR"},
+            {"ticker": "000400", "name": "D", "close": None, "amount": None, "market": "KR"}]
+    kept, out = scr.filter_universe(rows, "KR", 5e9, 1000)
+    assert [r["ticker"] for r in kept] == ["000300", "000200", "000100"] and out["no_data"] == 1

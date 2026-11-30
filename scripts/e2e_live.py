@@ -394,7 +394,8 @@ def run(s: requests.Session, pin: str) -> None:
         check(f"스크리닝 {m} (목록·필터·일봉)", sr.ok and sd["universe"]["after_filter"] > 0 and sd["scanned"] > 0
               and sd["no_data"] < sd["scanned"],
               (f"전체 {sd['universe']['total']} → 필터 {sd['universe']['after_filter']} → 훑음 {sd['scanned']}, "
-               f"후보 스윙 {sd['counts']['swing']}·단기 {sd['counts']['short']} · 제외 {sd['universe'].get('excluded')}")
+               f"후보 스윙 {sd['counts']['swing']}·단기 {sd['counts']['short']} · 제외 {sd['universe'].get('excluded')}"
+               f" · 목록 {sd['universe'].get('source')}")
               if sr.ok else sr.text[:120])
         if sr.ok and sd["candidates"]:
             c0 = sd["candidates"][0]

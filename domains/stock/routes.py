@@ -1449,7 +1449,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             if f is None:
                 no_feat += 1
                 continue
-            if f["amount20"] < min_amount:        # 하루만 많았던 종목 제외: 20일 평균으로 다시 확인
+            if f["amount20"] < min_amount or f["close"] < min_price:   # 20일 평균 거래대금·일봉 종가로 다시 확인
                 thin += 1
                 continue
             if f["rs_pct"] is not None and sec_of(r["ticker"]):
