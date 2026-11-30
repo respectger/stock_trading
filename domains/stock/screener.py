@@ -58,6 +58,11 @@ def filter_universe(rows: list[dict], market: str, min_amount: float, min_price:
     return kept, out
 
 
+def prefilter_amount(min_amount: float, session_open: bool) -> float:
+    """1차 거래대금 하한. 장중 목록은 오늘 누적 거래대금이라 기준의 5%만 본다 (20일 평균으로 다시 확인)."""
+    return min_amount * 0.05 if session_open else min_amount
+
+
 def completed(bars: list[dict], today: str | None) -> list[dict]:
     """장중이면 아직 바뀌는 오늘 봉을 뺀다."""
     if today and bars and bars[-1]["date"] == today:

@@ -1420,10 +1420,12 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         min_amount = body.min_amount or d["min_amount"]
         min_price = body.min_price or d["min_price"]
         rows = [{**r, "market": m} for r in uni["rows"]]
-        kept, excluded = scr.filter_universe(rows, m, min_amount, min_price)
+        sess = mk.session_status(m, now_fn())
+        # 장중에 받은 목록의 거래대금은 오늘 지금까지 값이라 작다 → 1차 필터는 느슨하게, 20일 평균으로 다시 확인
+        kept, excluded = scr.filter_universe(rows, m, scr.prefilter_amount(min_amount, sess["state"] == "open"),
+                                             min_price)
         watched = {(it["ticker"], it["market"]) for it in load()}
         scan = kept[:body.scan_n]
-        sess = mk.session_status(m, now_fn())
         today = now_fn().astimezone(mk.MARKETS[m]["tz"]).date().isoformat() if sess["state"] == "open" else None
         idx_bars, idx_res = prices.public_bars(scr.INDEX_FOR[m], "IDX")
         idx_bars = scr.completed(idx_bars, today)

@@ -104,3 +104,7 @@ def test_screen_api(tmp_path, monkeypatch):
     logs = list((tmp_path / "journal" / "screening").glob("*.jsonl"))
     assert logs and "screen_run" in logs[0].read_text(encoding="utf-8")
     assert c.post("/api/screen", json={"market": "JP"}).status_code == 422
+
+
+def test_prefilter_amount_intraday():
+    assert scr.prefilter_amount(5e9, False) == 5e9 and scr.prefilter_amount(5e9, True) == 2.5e8
