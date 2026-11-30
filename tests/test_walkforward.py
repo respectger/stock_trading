@@ -89,3 +89,39 @@ def test_choose_needs_enough_train_trades():
     p = wf.prepare(st, short)
     pick = wf.choose(p, st, (short[0]["bars"][0]["date"], short[0]["bars"][-1]["date"]), COSTS)
     assert (pick["stop_pct"], pick["target_pct"]) == (st["stop_pct"], st["target_pct"]) and pick["score"] is None
+
+
+def test_regime_allow_up_down_and_warmup():
+    bars = [{"date": f"d{i:03d}", "close": float(c)} for i, c in enumerate([10, 10, 10, 13, 7])]
+    up, down = wf.regime_allow(bars, n=3, mode="up"), wf.regime_allow(bars, n=3, mode="down")
+    assert not up("d000") and not up("d001")          # 이동평균 계산 전엔 받지 않음
+    assert up("d003") and not down("d003")            # 13 > (10+10+13)/3
+    assert down("d004") and not up("d004")            # 7 < (10+13+7)/3
+    assert not up("없는날")
+
+
+def test_filter_only_removes_signals():
+    s = series(k=2)
+    base = wf.prepare(wf.STRATEGIES[1], s)
+    none = wf.prepare(wf.STRATEGIES[1], s, allow=lambda d: False)
+    assert any(any(p["signals"]) for p in base) and not any(any(p["signals"]) for p in none)
+    half = wf.prepare(wf.STRATEGIES[1], s, allow=lambda d: d < "2020-01-01")
+    for a, b in zip(base, half):
+        assert all((not y) or x for x, y in zip(a["signals"], b["signals"]))
+
+
+def test_compare_regimes_and_markdown():
+    s = series(k=2)
+    index = [{"date": b["date"], "open": b["close"], "high": b["close"], "low": b["close"], "close": b["close"]}
+             for b in s[0]["bars"]]
+    cmp_ = wf.compare_regimes(s, index, COSTS)
+    assert [r["key"] for r in cmp_["variants"]] == ["B", "B-up", "B-down"]
+    up, down, base = cmp_["variants"][1], cmp_["variants"][2], cmp_["variants"][0]
+    assert up["summary"]["wf_trades"] + down["summary"]["wf_trades"] <= base["summary"]["wf_trades"] + 5
+    assert cmp_["index"]["wf_total_pct"] is not None and cmp_["title"]
+    for r in cmp_["variants"]:
+        assert 0 <= (r["summary"]["in_market_pct"] or 0) <= 100
+    md = wf.regime_markdown({"meta": {"created_at": "2026-11-30T20:00", "universe": "테스트", "stocks": 2, "failed": 0,
+                                      "index_source": "가짜", "data_start": "a", "data_end": "b", "source": "가짜",
+                                      "costs": COSTS, "costs_source": "테스트"}, "compare": cmp_})
+    assert "코스피 200일선 위" in md and "시장 노출" in md and "미래를 보장하지 않음" in md
