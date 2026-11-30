@@ -301,3 +301,8 @@ def test_auto_api(tmp_path, monkeypatch):
     assert c.put("/api/auto/settings", json={"max_auto_buys_per_day": 0}).status_code == 400
     assert c.post("/api/auto/run").json() == {"ran": False, "reason": "자동 모드 꺼짐"}
     assert c.delete("/api/auto/strategies/nope").status_code == 404
+    w = c.get("/api/auto/weekly").json()
+    assert w["week"].startswith("20") and "criteria" in w
+    assert c.get("/api/auto/weekly?week=bad").status_code == 400
+    saved = c.post("/api/auto/weekly/save").json()
+    assert saved["file"].startswith("reports/auto/weekly_") and (tmp_path / "auto" / saved["file"].split("/")[-1]).exists()

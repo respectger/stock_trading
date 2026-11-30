@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,7 @@ from domains.stock import risk
 from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
+from domains.stock import autoreport as ar
 from domains.stock import finder
 from domains.stock import walkforward as wf
 from domains.stock import disclosures as disc_mod
@@ -1169,6 +1171,15 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                         else "이번 주 완료 거래가 없어요. 보유 중인 거래 메모를 확인해 보세요.")
                 if brief_push_on() and push.subs():
                     push.send_async("주간 복기", body, "/#journal")
+                try:  # 자동매매 주간 성과(모의 vs 백테스트) 저장, 큰 괴리면 알림
+                    rep = app.state.auto_weekly_report(wk)
+                    if rep["rows"]:
+                        app.state.save_auto_weekly(rep)
+                        if rep["gaps"] and push.subs():
+                            push.send_async("자동매매 성과 경고", "백테스트보다 크게 나쁜 전략: " + ", ".join(rep["gaps"]),
+                                            "/#auto")
+                except Exception:
+                    pass
 
     app.state.scheduled_briefs = scheduled_briefs
 
@@ -1395,6 +1406,53 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         except OrderBlocked as exc:
             raise HTTPException(400, str(exc))
         return strat
+
+    # ---- 주간 성과: 모의 vs 백테스트 ----
+    auto_reports = (Path(reports_dir).parent if reports_dir else ROOT / "reports") / "auto"
+
+    def auto_expectations(strategies: list[dict]) -> dict:
+        out, cache = {}, {}
+        for st in strategies:
+            bt = st.get("backtest") or {}
+            try:
+                if st.get("kind") == "basket":
+                    name = bt.get("report")
+                    if name not in cache:
+                        f = strategy_dir / (name or "")
+                        cache[name] = json.loads(f.read_text(encoding="utf-8")) if name and f.exists() else None
+                    rep = cache[name]
+                    check = next((r for r in (rep or {}).get("results", []) if r["key"] == st.get("preset")), None)
+                    out[st["id"]] = ar.expect_basket(check, name)
+                else:
+                    out[st["id"]] = ar.expect_single(reports.read(bt["report_id"], None) if bt.get("report_id") else None)
+            except Exception:
+                out[st["id"]] = None
+        return out
+
+    def auto_weekly_report(week: str | None = None) -> dict:
+        now = now_fn().astimezone(mk.KST)
+        week = week or jr.week_key(now.isoformat())
+        if not re.fullmatch(r"\d{4}-W\d{2}", week):
+            raise HTTPException(400, "주는 2026-W48 처럼 적어요.")
+        strategies = auto.settings()["strategies"]
+        return ar.weekly(auto.positions(), strategies, auto_expectations(strategies), week, now.date())
+
+    def save_auto_weekly(rep: dict) -> str:
+        auto_reports.mkdir(parents=True, exist_ok=True)
+        path = auto_reports / f"weekly_{rep['week']}.md"
+        path.write_text(ar.markdown(rep, now_fn().astimezone(mk.KST).isoformat(timespec="minutes")), encoding="utf-8")
+        return f"reports/auto/{path.name}"
+
+    @router.get("/auto/weekly")
+    def auto_weekly(week: str | None = None):
+        return auto_weekly_report(week)
+
+    @router.post("/auto/weekly/save")
+    def auto_weekly_save(week: str | None = None):
+        rep = auto_weekly_report(week)
+        return {"week": rep["week"], "file": save_auto_weekly(rep), "gaps": rep["gaps"]}
+
+    app.state.auto_weekly_report, app.state.save_auto_weekly = auto_weekly_report, save_auto_weekly
 
     @router.patch("/auto/strategies/{sid}")
     def auto_toggle(sid: str, body: AutoTogglePatch):
