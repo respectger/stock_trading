@@ -185,5 +185,21 @@ def snapshot(book: dict, marks: dict, fx_now: float | None) -> dict:
     }
 
 
+def start_equity(orders: list[dict], capital_krw: float, cutoff: str, close_before, fx_now: float | None) -> float | None:
+    """cutoff(YYYY-MM-DD) 직전 장 마감 기준 평가 총액 (그날 전 주문만 반영, 보유는 그 전 마지막 종가로 평가).
+
+    close_before(ticker, market, cutoff) → 그 전 마지막 종가 (모르면 None → 평가 불가 None).
+    미국 종목은 지금 환율로 환산한다 (환율 변동분은 손실에 넣지 않음).
+    """
+    led = ledger([o for o in orders if (o.get("at") or "")[:10] < cutoff], capital_krw)
+    marks = {}
+    for k in led["positions"]:
+        try:
+            marks[k] = close_before(k[0], k[1], cutoff)
+        except Exception:
+            marks[k] = None
+    return snapshot(led, marks, fx_now)["equity_krw"]
+
+
 def _now() -> str:
     return datetime.now(KST).isoformat(timespec="seconds")
