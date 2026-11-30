@@ -49,6 +49,11 @@ def _clean(v) -> float | None:
     return None if math.isnan(f) or math.isinf(f) else f
 
 
+def _positive(v) -> float | None:
+    f = _clean(v)
+    return f if f is not None and f > 0 else None
+
+
 def _text(v) -> str | None:
     """표의 글자 값. 비었거나 NaN이면 None (pandas NaN이 'nan' 글자로 새지 않게)."""
     if v is None or (isinstance(v, float) and math.isnan(v)):
@@ -216,9 +221,10 @@ def _frame_to_bars(df) -> list[Bar]:
         d = idx.date() if hasattr(idx, "date") else date.fromisoformat(str(idx)[:10])
         bars.append({
             "date": d.isoformat(),
-            "open": _clean(row.get("Open")),
-            "high": _clean(row.get("High")),
-            "low": _clean(row.get("Low")),
+            # 거래정지일 등은 시가·고가·저가가 0으로 온다: 0원 체결로 보지 않도록 비워 둔다
+            "open": _positive(row.get("Open")),
+            "high": _positive(row.get("High")),
+            "low": _positive(row.get("Low")),
             "close": close,
             "volume": _clean(row.get("Volume")),
         })
