@@ -363,6 +363,19 @@ def run(s: requests.Session, pin: str) -> None:
         card_ = ((j(s.get(f"{BASE}/api/stocks/{m_}/{t_}")).get("cards") or {}).get("swing") or {})
         check(f"신호 카드에 공시 반영 {m_}:{t_}", bool(dc.get("ok")) and bool(card_.get("data_limits")),
               f"{card_.get('decision')} · 한계 {len(card_.get('data_limits') or [])}개")
+    # ---- 재무·밸류 (국내 DART 키 필요, 미국 yfinance 키 없음) ----
+    for m_, t_ in (("KR", "005930"), ("US", "AAPL")):
+        raw_ = s.get(f"{BASE}/api/stocks/{m_}/{t_}", timeout=120)
+        fu = (j(raw_).get("fundamentals") or {})
+        dart_ = os.environ.get("DART_API_KEY", "")
+        if dart_ and dart_ in raw_.text:
+            check(f"재무 {m_}:{t_} 응답에 비밀 값 없음", False, "응답에 키가 들어 있어요")
+        if m_ == "KR" and not dart_:
+            check(f"재무 {m_}:{t_} (키 없음 안내)", not fu.get("ok") and bool(fu.get("missing_key")), str(fu.get("text")))
+            continue
+        sm = fu.get("summary") or {}
+        check(f"재무 {m_}:{t_} (실데이터)", bool(fu.get("ok")) and sm.get("per") is not None,
+              f"{fu.get('text')} · {fu.get('period')} · 출처 {fu.get('source')}")
     # ---- 매크로 (FRED 공개 CSV, 키 없음) ----
     mc_ = j(s.get(f"{BASE}/api/macro", timeout=120))
     rows_ = mc_.get("rows") or []

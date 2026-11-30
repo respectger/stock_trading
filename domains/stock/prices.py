@@ -268,7 +268,9 @@ class PublicProvider:
             today = datetime.now(KST).date().isoformat()
             key = f"universe_{market}"
             cached = self.cache.read(key, None)
-            if cached and cached.get("date") == today:
+            # 예전 국내 목록에는 시가총액이 없어서 다시 받는다
+            old_kr = market == "KR" and cached and cached.get("rows") and "marcap" not in cached["rows"][0]
+            if cached and cached.get("date") == today and not old_kr:
                 return cached
             try:
                 out = self._kr_universe() if market == "KR" else self._us_universe()
@@ -397,6 +399,70 @@ class PublicProvider:
         items = [x for x in ds.normalize_us(r.json(), cik) if x["date"] >= since]
         return {"items": items, "source": ds.SOURCE["US"]}
 
+    def fundamentals(self, ticker: str, market: str) -> dict:
+        """재무 요약 원자료. 국내 DART(키 필요) + KRX 시가총액, 미국 yfinance 종목 정보."""
+        from domains.stock import fundamentals as fd
+        if market == "US":
+            import yfinance as yf
+            info = yf.Ticker(ticker).get_info() or {}
+            if not info:
+                raise ValueError("yfinance 종목 정보가 비어 있어요")
+            return {"summary": fd.summarize_us(info), "period": "최근 12개월·최근 분기 (yfinance 기준)",
+                    "source": fd.SOURCE["US"]}
+        import requests
+        from core.config import get_secret
+        key = get_secret("DART_API_KEY")
+        if not key:
+            raise KeyError("DART_API_KEY 없음 (.env에 넣으면 켜져요)")
+        try:
+            return self._dart_fundamentals(ticker, key)
+        except requests.RequestException as exc:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+            raise ValueError(f"DART 연결 실패 ({type(exc).__name__}{f' HTTP {code}' if code else ''})") from None
+
+    def _dart_fundamentals(self, ticker: str, key: str) -> dict:
+        import requests
+        from domains.stock import fundamentals as fd
+        corp = self._dart_corp_code(ticker, key)
+        if not corp:
+            raise ValueError("DART 고유번호를 찾지 못했어요")
+
+        def get(year: int, code: str):
+            r = requests.get("https://opendart.fss.or.kr/api/fnlttSinglAcnt.json", timeout=15, params={
+                "crtfc_key": key, "corp_code": corp, "bsns_year": str(year), "reprt_code": code})
+            r.raise_for_status()
+            b = r.json()
+            if b.get("status") == "013":
+                return None
+            if b.get("status") != "000":
+                raise ValueError(f"DART 응답 {b.get('status')}: {str(b.get('message'))[:80]}")
+            return fd.parse_dart(b.get("list") or [])
+
+        y = datetime.now(KST).year
+        annual = alabel = None
+        for yr in (y - 1, y - 2):
+            annual = get(yr, "11011")
+            if annual:
+                alabel = f"{yr} 사업보고서 ({annual['fs']})"
+                break
+        quarter = qlabel = None
+        for yr, code in ((y, "11014"), (y, "11012"), (y, "11013"), (y - 1, "11014")):
+            quarter = get(yr, code)
+            if quarter:
+                qlabel = f"{yr} {fd.REPORTS[code]} ({quarter['fs']})"
+                break
+        if not annual and not quarter:
+            raise ValueError("DART 재무 데이터가 없어요")
+        marcap = None
+        try:
+            row = next((r for r in self.universe("KR")["rows"] if r["ticker"] == ticker), None)
+            marcap = (row or {}).get("marcap")
+        except Exception:
+            marcap = None
+        return {"summary": fd.summarize_kr(annual, quarter, marcap),
+                "period": " / ".join(x for x in (alabel, qlabel) if x),
+                "source": fd.SOURCE["KR"] + ("" if marcap else " (시가총액 확인 불가 → PER·PBR 없음)")}
+
     @staticmethod
     def earnings_date(ticker: str, market: str) -> str | None:
         """다음 실적 발표 예정일. 미국만 (yfinance 일정, 보조 출처). 국내는 공개 일정 출처가 없어 None."""
@@ -468,7 +534,8 @@ class PublicProvider:
         for _, r in df.iterrows():
             rows.append({"ticker": str(r.get("Code")), "name": str(r.get("Name")),
                          "close": _clean(r.get("Close")), "amount": _clean(r.get("Amount")),
-                         "dept": str(r.get("Dept") or ""), "segment": str(r.get("Market") or "")})
+                         "dept": str(r.get("Dept") or ""), "segment": str(r.get("Market") or ""),
+                         "marcap": _clean(r.get("Marcap"))})
         return {"rows": rows, "source": "FinanceDataReader StockListing('KRX') (KRX 상장 목록, 마지막 거래일 기준)"}
 
     @staticmethod

@@ -38,7 +38,7 @@ def rr_after_costs(entry: float, stop: float, target: float, buy_cost_pct: float
 def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: int = 1,
           buy_cost_pct: float = 0.0, sell_cost_pct: float = 0.0, source: str | None = None,
           stale: bool = False, intraday: bool = False, disclosure: dict | None = None,
-          macro: dict | None = None,
+          macro: dict | None = None, fundamentals: dict | None = None,
           size_fn: Callable[[float, float, float], dict] | None = None) -> dict:
     st = STYLES.get(style) or STYLES["swing"]
     a = atr(bars, 14)
@@ -115,6 +115,14 @@ def build(bars: list[dict], currency: str, style: str = "swing", *, conditions: 
         limits.extend(lines)
         if lower and conf != "낮음":
             conf, conf_why = "낮음", "시장 환경이 '위험 회피'라 낮춤. " + conf_why
+
+    # 재무 (fundamentals.assess). 적자·고부채·매출 급감은 경고만
+    if fundamentals is not None:
+        fa = fundamentals.get("assess") if fundamentals.get("ok") else None
+        if fa and fa.get("warn"):
+            limits.append("재무 주의: " + ", ".join(fa["warn"]))
+        elif not fa:
+            limits.append(str(fundamentals.get("text") or "재무 확인 불가"))
 
     size = None
     if size_fn is not None and not reasons:

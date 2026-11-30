@@ -24,6 +24,7 @@ from domains.stock import finder
 from domains.stock import disclosures as disc_mod
 from domains.stock import flows as flows_mod
 from domains.stock import macro as macro_mod
+from domains.stock import fundamentals as fund_mod
 from domains.stock.sector import SOURCES as SECTOR_SOURCES, SectorService
 from domains.stock import card as card_mod
 from domains.stock import indicators as ind
@@ -325,7 +326,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 "rules": rules, "ma20": ma[20], "ma60": ma[60], "cards": cards,
                 "sector": sectors.get(it["ticker"], it["market"]), "strength": strength(it["market"], bars),
                 "flows": flows_for(it["ticker"], it["market"]),
-                "disclosures": disclosures_for(it["ticker"], it["market"])}
+                "disclosures": disclosures_for(it["ticker"], it["market"]),
+                "fundamentals": fundamentals_for(it["ticker"], it["market"])}
 
     def flows_for(ticker: str, market: str) -> dict:
         """외국인·기관 순매수 (국내만). 1시간 캐시. 실패하면 이전 값 또는 '확인 불가'."""
@@ -397,6 +399,40 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 cache.write(key, {"ts": now, "out": out})
         a = disc_mod.assess(out["items"], today, earnings_date=out.get("earnings_date"), style=style)
         return {**out, "assess": a, "text": disc_mod.describe(a)}
+
+    def fundamentals_for(ticker: str, market: str, fetch: bool = True) -> dict:
+        """재무·밸류. 하루 캐시, 실패는 10분 캐시. 키 없으면 '확인 불가'."""
+        fn = getattr(prices.provider, "fundamentals", None)
+        if fn is None:
+            return {"ok": False, "text": "재무 확인 불가 (제공자 미지원)", "source": None}
+        key = f"fund_{market}_{ticker}"
+        now = time.time()
+        cached = cache.read(key, None)
+        if cached and now - cached["ts"] < 86400:
+            return cached["out"]
+        if not fetch:      # 스크리닝처럼 여러 종목을 한꺼번에 볼 땐 받아 둔 값만 쓴다
+            return ({**cached["out"], "stale": True} if cached else
+                    {"ok": False, "text": "재무 아직 안 받음 (종목 화면을 열면 받아요)", "source": fund_mod.SOURCE.get(market)})
+        failed = cache.read(f"{key}_fail", None)
+        if failed and now - failed["ts"] < 600:
+            return cached["out"] if cached else failed["out"]
+        try:
+            got = fn(ticker, market)
+            summ = got["summary"]
+            a = fund_mod.assess(summ)
+            out = {"ok": True, "summary": summ, "assess": a, "text": fund_mod.describe(summ, a),
+                   "period": got.get("period"), "source": got.get("source"),
+                   "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+        except KeyError as exc:
+            return {"ok": False, "missing_key": True, "source": fund_mod.SOURCE.get(market),
+                    "text": f"재무 확인 불가 ({str(exc).strip(chr(39))})"}
+        except Exception as exc:
+            msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
+            fail = {"ok": False, "text": f"재무 확인 불가 ({msg})", "source": fund_mod.SOURCE.get(market)}
+            cache.write(f"{key}_fail", {"ts": now, "out": fail})
+            return {**cached["out"], "stale": True, "error": msg} if cached else fail
+        cache.write(key, {"ts": now, "out": out})
+        return out
 
     macro_lock = threading.Lock()
     macro_busy = threading.Event()
@@ -667,7 +703,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             return st["fee_pct_kr"], st["fee_pct_kr"] + st["tax_pct_kr_sell"]
         return st["fee_pct_us"], st["fee_pct_us"]
 
-    def make_card(ticker: str, market: str, bars: list[dict], style: str, conditions: int, q: dict | None) -> dict:
+    def make_card(ticker: str, market: str, bars: list[dict], style: str, conditions: int, q: dict | None,
+                  deep: bool = True) -> dict:
         """신호 카드 (5절). 수량은 모의 계좌 기준 risk_check."""
         buy_c, sell_c = costs_for(market)
         sess = mk.session_status(market, now_fn())
@@ -677,6 +714,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                               buy_cost_pct=buy_c, sell_cost_pct=sell_c, source=(q or {}).get("source"),
                               stale=bool((q or {}).get("stale")), intraday=intraday,
                               disclosure=disclosures_for(ticker, market, style), macro=macro_snapshot(wait=False),
+                              fundamentals=fundamentals_for(ticker, market, fetch=deep),
                               size_fn=lambda e, st_, tg: risk_check(ticker, market, e, st_, tg))
 
     signals.card_fn = lambda r, bars, q: make_card(r["ticker"], r["market"], bars, r.get("style") or "swing",
@@ -1422,7 +1460,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         for style, lst in picks.items():
             lst.sort(key=lambda x: -x[0])
             for score, r, f, why, cb, res in lst[:scr.MAX_PER_STYLE]:
-                cd = make_card(r["ticker"], m, cb, style, 1, res)
+                cd = make_card(r["ticker"], m, cb, style, 1, res, deep=False)
                 c = scr.card(r, f, style, why, cd)
                 c["in_watchlist"] = (r["ticker"], m) in watched
                 c["sector"] = sec_of(r["ticker"]) or sectors.name(r["ticker"], m)   # 후보만 한 종목씩 조회
