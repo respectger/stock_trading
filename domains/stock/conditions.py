@@ -15,6 +15,7 @@ TYPES: dict[str, dict] = {
     "change_below": {"label": "당일 등락률 이하", "value": "등락률 % (하락은 음수)", "n": None},
     "ma_cross_up":   {"label": "이동평균 상향 돌파", "value": None, "n": (20, 2, 120)},
     "ma_cross_down": {"label": "이동평균 하향 이탈", "value": None, "n": (20, 2, 120)},
+    "ma_above":      {"label": "종가가 이동평균 위 (추세 필터)", "value": None, "n": (60, 2, 250)},
     "volume_spike": {"label": "거래량 급증 (N일 평균의 몇 배)", "value": "배수", "n": (20, 5, 60)},
     "rsi_below":    {"label": "RSI(14) 이하", "value": "RSI 값", "n": None},
     "rsi_above":    {"label": "RSI(14) 이상", "value": "RSI 값", "n": None},
@@ -82,6 +83,7 @@ def describe(rule: dict, currency: str) -> str:
         "change_below": lambda: f"당일 등락률 ≤ {v:+.2f}%",
         "ma_cross_up": lambda: f"종가가 {n}일 이동평균을 아래에서 위로 돌파",
         "ma_cross_down": lambda: f"종가가 {n}일 이동평균을 위에서 아래로 이탈",
+        "ma_above": lambda: f"종가 > {n}일 이동평균",
         "volume_spike": lambda: f"거래량 ≥ 직전 {n}일 평균의 {v:g}배",
         "rsi_below": lambda: f"RSI(14) ≤ {v:g}",
         "rsi_above": lambda: f"RSI(14) ≥ {v:g}",
@@ -141,6 +143,12 @@ def evaluate(rule: dict, bars: list[dict], currency: str) -> dict:
             met = prev >= ma_prev and price < ma_now
         return result(met, f"종가 {fmt_price(price, currency)} / {n}일 평균 {fmt_price(ma_now, currency)} "
                            f"(전일 {fmt_price(prev, currency)} / {fmt_price(ma_prev, currency)})")
+
+    if t == "ma_above":
+        ma = sma(closes, n)
+        if ma is None:
+            return no_data(f"{n}일 이동평균을 계산할 데이터가 부족해요 ({len(closes)}일치).")
+        return result(price > ma, f"종가 {fmt_price(price, currency)} / {n}일 평균 {fmt_price(ma, currency)}")
 
     if t == "volume_spike":
         vols = [b["volume"] for b in bars]
