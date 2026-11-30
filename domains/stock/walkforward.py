@@ -30,6 +30,7 @@ STRATEGIES: list[dict] = [
 ]
 TRAIN_YEARS, FOLDS, OOS_YEARS = 3, 5, 2
 MIN_RR = 1.5
+MIN_TRAIN_TRADES = 30   # 학습 구간 거래가 이보다 적으면 주변값을 고르지 않고 기본값을 쓴다 (적은 거래로 고르면 우연에 맞춤)
 # 0단계 게이트 (2026-11-30 사용자가 추천값으로 확정)
 GATE = {"wf_folds_positive": 3, "min_trades": 30, "positive_stock_ratio": 0.5}
 
@@ -112,6 +113,7 @@ def aggregate(per: list[dict], trades: list[dict], span: tuple[str, str]) -> dic
         "avg_mdd_pct": _avg([p["mdd_pct"] for p in per]),
         "avg_sharpe": _avg([p["sharpe"] for p in per]),
         "positive_stocks": sum(1 for p in per if (p["total_return_pct"] or 0) > 0),
+        "traded_stocks": sum(1 for p in per if p["trades"]),          # 거래 없는 종목은 비율 계산에서 뺀다
         "win_rate_pct": len(wins) / len(trades) * 100 if trades else None,
         "avg_trade_pct": _avg(rets),
         "payoff": avg_w / -avg_l if (avg_w is not None and avg_l) else None,
@@ -122,12 +124,12 @@ def aggregate(per: list[dict], trades: list[dict], span: tuple[str, str]) -> dic
 
 
 def choose(prepped: list[dict], strategy: dict, span: tuple[str, str], costs: dict) -> dict:
-    """학습 구간에서 거래 1건당 평균 수익이 가장 높은 주변값. 거래가 없으면 기본값."""
+    """학습 구간에서 거래 1건당 평균 수익이 가장 높은 주변값. 거래가 MIN_TRAIN_TRADES 미만이면 기본값."""
     best = None
     for stop, target in grid(strategy):
         r = run_window(prepped, span, stop_pct=stop, target_pct=target, max_days=strategy["max_days"], costs=costs)
         score = r["avg_trade_pct"]
-        if score is not None and (best is None or score > best["score"]):
+        if score is not None and r["trades"] >= MIN_TRAIN_TRADES and (best is None or score > best["score"]):
             best = {"stop_pct": stop, "target_pct": target, "score": score, "trades": r["trades"]}
     return best or {"stop_pct": strategy["stop_pct"], "target_pct": strategy["target_pct"], "score": None, "trades": 0}
 
@@ -161,7 +163,8 @@ def validate(strategy: dict, series: list[dict], costs: dict, end: str | None = 
 
 def gate_checks(folds: list[dict], wf_total_pct: float, wf_trades: int, oos: dict) -> list[dict]:
     pos_folds = sum(1 for f in folds if (f["result"]["avg_return_pct"] or 0) > 0)
-    ratio = oos["positive_stocks"] / oos["stocks"] if oos["stocks"] else 0
+    traded = oos.get("traded_stocks", oos["stocks"])
+    ratio = oos["positive_stocks"] / traded if traded else 0
     g = GATE
     return [
         {"name": "walk-forward 시험 구간 합산 수익 (비용 후)", "value": f"{wf_total_pct:+.2f}%", "need": "> 0",
@@ -174,7 +177,7 @@ def gate_checks(folds: list[dict], wf_total_pct: float, wf_trades: int, oos: dic
          "ok": wf_trades >= g["min_trades"]},
         {"name": "OOS 거래 수", "value": f"{oos['trades']}건", "need": f"{g['min_trades']}건 이상",
          "ok": oos["trades"] >= g["min_trades"]},
-        {"name": "OOS 플러스 종목 비율", "value": f"{oos['positive_stocks']}/{oos['stocks']}",
+        {"name": "OOS 플러스 종목 비율 (거래 있던 종목 중)", "value": f"{oos['positive_stocks']}/{traded}",
          "need": f"{g['positive_stock_ratio']:.0%} 이상", "ok": ratio >= g["positive_stock_ratio"]},
     ]
 
@@ -201,7 +204,8 @@ def markdown(report: dict) -> str:
     if d["selected"]:
         p = d["params"]
         lines += [f"확정 규칙 후보: 손절 -{p['stop_pct']}% / 목표 +{p['target_pct']}% / 최대 {p['max_days']}거래일 "
-                  "(마지막 학습 3년에서 고른 값). 등록은 사용자가 자동매매 화면에서 직접 해요.", ""]
+                  "(마지막 학습 3년에서 고른 값). 지금 자동매매 화면은 조건 1개 전략만 받아서, "
+                  "이 묶음 규칙을 등록하려면 등록 기능 추가가 먼저 필요해요.", ""]
     lines += ["## 데이터와 비용", "| 항목 | 값 |", "|---|---|",
               f"| 종목 | {meta['universe']} ({meta['stocks']}개 받음, {meta['failed']}개 실패) |",
               f"| 시세 출처 | {meta['source']} (받은 시각 {meta['created_at']}) |",
@@ -231,8 +235,9 @@ def markdown(report: dict) -> str:
 
 
 NOTES = [
-    "종목은 오늘 기준 시가총액 상위라 그동안 상장폐지·순위 밖으로 밀려난 종목이 빠져 있어요 (생존편향). 실제보다 좋게 나올 수 있어요.",
-    "수익은 종목마다 가진 돈 전부로 복리 계산한 값을 같은 비중으로 평균했어요. 실제 자금 배분·동시 보유 8종목 한도는 반영하지 않았어요.",
+    "종목은 오늘 기준 시가총액 상위라 그동안 상장폐지·순위 밖으로 밀려난 종목이 빠져 있고, 결과적으로 많이 오른 종목을 미리 알고 고른 셈이에요 "
+    "(생존편향·종목 선택의 룩어헤드). 실제보다 좋게 나올 수 있으니 '그냥 보유' 열과 꼭 비교하세요.",
+    "수익은 종목마다 가진 돈 전부로 복리 계산한 값을 같은 비중으로 평균했어요 (거래 없는 종목은 0%로 포함). 실제 자금 배분·동시 보유 8종목 한도는 반영하지 않았어요.",
     "같은 날 손절가와 목표가를 모두 지나면 손절로 봤어요 (보수적). 체결은 그 가격에 된다고 가정했어요.",
     "후보 2개 × 주변값 조합을 시험했으므로 우연히 좋아 보일 가능성이 남아 있어요. 1단계 모의 기록(3개월·30건)으로 다시 확인해야 해요.",
 ]

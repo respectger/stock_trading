@@ -54,7 +54,7 @@ def _fold(ret, trades=10):
 
 
 def test_gate_checks_and_decide():
-    oos = {"avg_return_pct": 2.0, "trades": 40, "positive_stocks": 6, "stocks": 10}
+    oos = {"avg_return_pct": 2.0, "trades": 40, "positive_stocks": 6, "stocks": 20, "traded_stocks": 10}
     folds = [_fold(1), _fold(1), _fold(1), _fold(-1), _fold(-1)]
     ok = wf.gate_checks(folds, 1.0, 50, oos)
     assert all(c["ok"] for c in ok)
@@ -80,3 +80,12 @@ def test_markdown_report():
     md = wf.markdown({"meta": meta, "results": results, "decision": wf.decide(results), "notes": wf.NOTES})
     assert "후보 A" in md and "후보 B" in md and "| OOS |" in md
     assert "과거 성과이며 미래를 보장하지 않음" in md and "최종 판단과 책임은 사용자에게 있음" in md
+
+
+def test_choose_needs_enough_train_trades():
+    """학습 거래가 적으면 주변값을 고르지 않고 기본값을 쓴다."""
+    short = [{"ticker": "T", "name": "t", "currency": "KRW", "bars": rand_bars(600, seed=5)}]
+    st = wf.STRATEGIES[0]
+    p = wf.prepare(st, short)
+    pick = wf.choose(p, st, (short[0]["bars"][0]["date"], short[0]["bars"][-1]["date"]), COSTS)
+    assert (pick["stop_pct"], pick["target_pct"]) == (st["stop_pct"], st["target_pct"]) and pick["score"] is None
