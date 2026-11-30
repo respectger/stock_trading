@@ -99,6 +99,29 @@ def _dart_error(r) -> str:
         return "DART 고유번호 파일을 받지 못했어요"
 
 
+def _naver_kr_by_marcap(pages: int = 2) -> dict[str, float]:
+    """네이버 증권 모바일 시가총액 순위 (코스피·코스닥 각 pages×100종목). {종목코드: 시가총액 또는 순위 점수}."""
+    import requests
+    out: dict[str, float] = {}
+    for mkt in ("KOSPI", "KOSDAQ"):
+        for page in range(1, pages + 1):
+            r = requests.get(f"https://m.stock.naver.com/api/stocks/marketValue/{mkt}",
+                             params={"page": page, "pageSize": 100}, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            body = r.json()
+            items = body.get("stocks") if isinstance(body, dict) else body
+            if not isinstance(items, list):
+                items = next((v for v in (body.values() if isinstance(body, dict) else []) if isinstance(v, list)), [])
+            for i, it in enumerate(items):
+                code = str(it.get("itemCode") or it.get("code") or it.get("symbolCode") or "")
+                if not code:
+                    continue
+                mv = _clean(str(it.get("marketValue") or "").replace(",", ""))
+                # 시가총액 글자를 못 읽으면 순위로 대신 (정렬에만 쓰고 화면 수치로는 쓰지 않음)
+                out[code] = mv if mv else float(10_000 - (page - 1) * 100 - i)
+    return out
+
+
 def _find_key(obj, key: str, depth: int = 0):
     """JSON 안에서 key(소문자 비교)의 첫 문자열/숫자 값을 찾는다."""
     if depth > 6:
@@ -285,6 +308,18 @@ class PublicProvider:
                 # 장중엔 거래대금이 비어 오기도 한다: 좋은 이전 목록이 있으면 그걸 쓰고, 덮어쓰지 않는다
                 if cached and not cached.get("partial"):
                     return {**cached, "stale": True}
+                if market == "KR":
+                    try:
+                        top = _naver_kr_by_marcap()
+                    except Exception:
+                        top = {}
+                    if top:
+                        # KRX 목록의 이름·소속부(관리종목 판별)는 그대로 두고 시가총액만 네이버 값으로 채운다
+                        for r in rows:
+                            if r["ticker"] in top and r.get("marcap") is None:
+                                r["marcap"] = top[r["ticker"]]
+                        return {**out, "partial": True, "source": out["source"] +
+                                " · 장중이라 거래대금 비어 있음 → 네이버 증권 시가총액 순으로 대신 고름"}
                 return {**out, "partial": True,
                         "source": out["source"] + " · 거래대금 비어 있음(장중) → 시가총액 순으로 대신 고름"}
             self.cache.write(key, out)

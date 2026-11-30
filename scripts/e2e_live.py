@@ -37,6 +37,18 @@ OUT = ROOT / "reports" / "e2e"
 results: list[tuple[str, bool, str]] = []
 
 
+def _naver_top_diag() -> str:
+    """국내 장중 목록 대체(네이버 시가총액 순위) 응답 모양 (실패 진단용)."""
+    try:
+        r = requests.get("https://m.stock.naver.com/api/stocks/marketValue/KOSPI", params={"page": 1, "pageSize": 3},
+                         timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+        b = r.json()
+        first = (b.get("stocks") or [None])[0] if isinstance(b, dict) else (b[0] if b else None)
+        return f" · 네이버 HTTP {r.status_code} 키 {list(b)[:8] if isinstance(b, dict) else type(b).__name__} 첫 행 {str(first)[:300]}"
+    except Exception as exc:
+        return f" · 네이버 진단 실패 {type(exc).__name__}"
+
+
 def check(name: str, ok: bool, detail: str = "") -> bool:
     results.append((name, bool(ok), detail))
     print(f"[{'OK' if ok else 'FAIL'}] {name}{' · ' + detail if detail else ''}", flush=True)
@@ -395,7 +407,7 @@ def run(s: requests.Session, pin: str) -> None:
               and sd["no_data"] < sd["scanned"],
               (f"전체 {sd['universe']['total']} → 필터 {sd['universe']['after_filter']} → 훑음 {sd['scanned']}, "
                f"후보 스윙 {sd['counts']['swing']}·단기 {sd['counts']['short']} · 제외 {sd['universe'].get('excluded')}"
-               f" · 목록 {sd['universe'].get('source')}")
+               f" · 목록 {sd['universe'].get('source')}" + (_naver_top_diag() if m == "KR" and sd.get("scanned") == 0 else ""))
               if sr.ok else sr.text[:120])
         if sr.ok and sd["candidates"]:
             c0 = sd["candidates"][0]
