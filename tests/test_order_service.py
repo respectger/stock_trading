@@ -80,12 +80,14 @@ def test_blocks_whitelist_risk_and_missing_stop(env):
 
 def test_daily_limit_and_expiry(env):
     c, clock, _ = env
-    allow(c, "KR:005930", n=1)
+    allow(c, "KR:005930", "US:AAPL", n=1)
     a = c.post("/api/order-requests", json={**BUY, "qty": 5}).json()
-    b = c.post("/api/order-requests", json={**BUY, "qty": 5}).json()
+    b = c.post("/api/order-requests", json={"ticker": "AAPL", "market": "US", "side": "buy", "qty": 1,
+                                            "stop": 95, "target": 110}).json()
     assert c.post(f"/api/order-requests/{a['id']}/approve", json={"pin": "2468"}).status_code == 200
     r = c.post(f"/api/order-requests/{b['id']}/approve", json={"pin": "2468"})
     assert r.status_code == 400 and "횟수" in r.json()["detail"]
+    assert "횟수" in c.post("/api/order-requests", json={**BUY, "qty": 5}).json()["detail"]
     clock["t"] += timedelta(days=1)
     d = c.post("/api/order-requests", json={**BUY, "qty": 5}).json()
     clock["t"] += timedelta(minutes=6)

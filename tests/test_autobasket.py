@@ -60,6 +60,8 @@ def env(tmp_path):
     orders = OrderService(store, Store(tmp_path / "orders"), book, verify_pin=lambda p: p == PIN, now=lambda: clock["t"])
     orders.update_settings([f"KR:{t['ticker']}" for t in TICKERS], 3)
     prices = Prices()
+    orders.quote = prices.get
+    orders.risk_fn = lambda o: risk_check(o["ticker"], o["market"], o["price"], o["stop"], o["target"])
 
     def risk_check(t, m, entry, stop, target):
         held = sum(1 for p in auto.positions() if p["status"] == "open")

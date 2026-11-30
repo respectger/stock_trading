@@ -52,6 +52,8 @@ def env(tmp_path):
                           now=lambda: clock["t"])
     orders.update_settings(["KR:005930"], 3)
     prices = Prices()
+    orders.quote = prices.get
+    orders.risk_fn = lambda o: risk_check(o["ticker"], o["market"], o["price"], o["stop"], o["target"])
     acct = {"equity_krw": 10_000_000.0, "day_loss_krw": 0.0, "month_loss_krw": 0.0}
     pushes = []
 

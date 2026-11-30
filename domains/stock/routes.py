@@ -239,7 +239,9 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
     book = mock.MockBook(store, Store(orders_dir or ROOT / "journal" / "orders"), now=clock)
     app.state.book = book
     orders_svc = OrderService(store, Store(orders_dir or ROOT / "journal" / "orders"), book,
-                              verify_pin=lambda pin: app.state.auth.check_pin(pin), now=clock)
+                              verify_pin=lambda pin: app.state.auth.check_pin(pin), now=clock,
+                              quote=lambda t, m: prices.get(t, m),
+                              risk_fn=lambda o: risk_check(o["ticker"], o["market"], o["price"], o["stop"], o["target"]))
     app.state.order_service = orders_svc
     router = APIRouter(prefix="/api")
 

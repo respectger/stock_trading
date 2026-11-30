@@ -11,12 +11,18 @@
 - 요청은 5분 뒤 만료된다. 오래된 가격으로 승인되지 않게 한다.
 - 매수는 손절가·목표가가 있어야 하고, 리스크 점검을 통과한 수량 이하만 된다 (경고가 아니라 차단).
 - 일일·월간 손실 한도 도달 시 매수 차단 (risk 모듈).
+- 현재가 이탈 차단: 요청·승인할 때 현재가를 다시 조회해 주문 가격과 ±2% 넘게 다르면 차단 (직접 입력 가격 포함).
+- 데이터 지연 차단: 현재가가 지연(stale)됐거나 조회에 실패하면 요청·승인 차단.
+- 중복 요청 차단: 같은 종목·같은 방향의 승인 대기 요청이 있으면 새 요청을 받지 않는다.
+- 현재가 조회(quote)·리스크 재계산(risk_fn)이 연결되지 않았으면 막는다 (안전장치가 빠진 채 체결되지 않게).
 - 모든 요청·승인·거절·차단·만료를 감사 로그(journal/orders/날짜.jsonl)에 남긴다.
 
 자동 모드 (CLAUDE.md v0.4 12절 1단계, 모의 자동매매)
 - 사용자가 PIN으로 켠 자동 모드에서 전략 엔진(autotrade.py, 규칙 코드)이 요청한 주문만 auto_fill 로 모의 체결한다.
 - 주문 모듈이 직접 자동 모드가 켜져 있는지(auto_settings.enabled) 다시 확인한다. 꺼져 있으면 차단.
-- kill switch·화이트리스트·자동 매수 하루 횟수·리스크 재계산을 똑같이 적용한다.
+- kill switch·화이트리스트·자동 매수 하루 횟수를 똑같이 적용한다.
+- 매수는 엔진이 넘긴 리스크 결과를 믿지 않고 주문 모듈이 risk_fn 으로 직접 다시 계산하며,
+  현재가 지연·이탈(±2%) 점검도 다시 한다.
   청산(매도)은 위험을 줄이는 쪽이라 하루 횟수 제한에 넣지 않는다 (손절이 막히지 않게).
 - 자동 모드도 모의 체결뿐이다. 실제 주문 API 호출 코드는 없다.
 
@@ -36,6 +42,7 @@ from domains.stock.market import KST
 MODE = "mock"                 # 유일하게 지원하는 모드
 AUTO_DEFAULT_MAX_BUYS = 4     # 자동 모의 매수 하루 횟수 기본값
 REQUEST_TTL_SECONDS = 300
+MAX_PRICE_DEVIATION_PCT = 2.0  # 주문 가격과 현재가 차이 허용 범위 (2026-11-30 사용자 확정)
 DEFAULTS = {"kill_switch": False, "whitelist": [], "max_orders_per_day": 3}
 
 
@@ -45,9 +52,13 @@ class OrderBlocked(Exception):
 
 class OrderService:
     def __init__(self, store: Store, audit: Store, book: mock.MockBook,
-                 verify_pin: Callable[[str], bool], now: Callable[[], datetime] | None = None):
+                 verify_pin: Callable[[str], bool], now: Callable[[], datetime] | None = None,
+                 quote: Callable[[str, str], dict] | None = None,
+                 risk_fn: Callable[[dict], dict | None] | None = None):
+        """quote(ticker, market): 현재가 조회 결과 (ok·stale·quote.price). risk_fn(order): 매수 리스크 재계산."""
         self.store, self.audit, self.book = store, audit, book
         self.verify_pin = verify_pin
+        self.quote, self.risk_fn = quote, risk_fn
         self.now = now or (lambda: datetime.now(KST))
         self._lock = threading.Lock()
 
@@ -127,6 +138,8 @@ class OrderService:
         with self._lock:
             try:
                 self._gate(order["ticker"], order["market"])
+                self._check_duplicate(order)
+                self._check_price(order)
                 self._check_risk(order, risk_result)
             except OrderBlocked as exc:
                 self._log("order_request_blocked", {"order": _brief(order), "reason": str(exc)})
@@ -143,6 +156,40 @@ class OrderService:
             self.store.write("order_requests", reqs[-500:])
             self._log("order_requested", {"id": req["id"], "order": _brief(order), "risk": req["risk"]})
             return req
+
+    def _check_duplicate(self, order: dict) -> None:
+        for r in self._expire(self._requests()):
+            o = r["order"]
+            if r["status"] == "pending" and (o["ticker"], o["market"], o["side"]) == \
+                    (order["ticker"], order["market"], order["side"]):
+                raise OrderBlocked(f"{order['market']}:{order['ticker']} {'매수' if order['side'] == 'buy' else '매도'} "
+                                   "승인 대기 요청이 이미 있어요. 먼저 승인하거나 거절하세요 (중복 주문 방지).")
+
+    def _check_price(self, order: dict) -> None:
+        """현재가를 다시 조회해 지연·조회 실패·주문 가격 이탈이면 차단한다."""
+        if self.quote is None:
+            raise OrderBlocked("현재가 확인 수단이 연결되지 않아 주문할 수 없어요.")
+        try:
+            q = self.quote(order["ticker"], order["market"])
+        except Exception as exc:
+            raise OrderBlocked(f"현재가를 확인하지 못해 주문하지 않아요 ({type(exc).__name__}).")
+        if not q or not q.get("ok") or not (q.get("quote") or {}).get("price"):
+            raise OrderBlocked("현재가를 가져오지 못해(연결 끊김·데이터 없음) 주문하지 않아요.")
+        if q.get("stale"):
+            raise OrderBlocked("현재가가 지연된 값이라 주문하지 않아요. 데이터가 정상으로 돌아오면 다시 하세요.")
+        now = q["quote"]["price"]
+        dev = (order["price"] / now - 1) * 100
+        if abs(dev) > MAX_PRICE_DEVIATION_PCT:
+            raise OrderBlocked(f"주문 가격이 현재가 {now:,.2f} 대비 {dev:+.1f}%라 허용 범위 ±{MAX_PRICE_DEVIATION_PCT:g}%를 "
+                               "벗어나요 (현재가 이탈 차단).")
+
+    def _fresh_risk(self, order: dict) -> dict | None:
+        if self.risk_fn is None:
+            raise OrderBlocked("리스크를 다시 계산할 수 없어 매수하지 않아요 (risk_fn 미연결).")
+        try:
+            return self.risk_fn(order)
+        except Exception as exc:
+            raise OrderBlocked(f"리스크 재계산에 실패해 매수하지 않아요 ({getattr(exc, 'detail', None) or exc}).")
 
     @staticmethod
     def _check_risk(order: dict, risk_result: dict | None) -> None:
@@ -169,6 +216,7 @@ class OrderService:
             order = req["order"]
             try:
                 self._gate(order["ticker"], order["market"])
+                self._check_price(order)
                 self._check_risk(order, recheck(order) if order["side"] == "buy" else None)
                 filled = self.book.add({**order, "id": secrets.token_hex(4), "at": self.now().isoformat(timespec="seconds"),
                                         "via": "approved_order", "request_id": req_id})
@@ -206,6 +254,9 @@ class OrderService:
                     limit = int(auto.get("max_auto_buys_per_day", AUTO_DEFAULT_MAX_BUYS))
                     if self._auto_buys_today() >= limit:
                         raise OrderBlocked(f"오늘 자동 매수 횟수 한도({limit}회)에 도달했어요.")
+                    # 청산(매도)은 막지 않는다: 손절이 지연·이탈 점검에 걸려 늦어지지 않게 (엔진이 지연 가격이면 건너뜀)
+                    self._check_price(order)
+                    risk_result = self._fresh_risk(order) if order.get("stop") and order.get("target") else None
                 self._check_risk(order, risk_result)
                 filled = self.book.add({**order, "id": secrets.token_hex(4),
                                         "at": self.now().isoformat(timespec="seconds"),

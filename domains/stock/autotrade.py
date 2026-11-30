@@ -13,7 +13,7 @@
 안전장치
 - kill switch 켜짐, 자동 모드 꺼짐, 화이트리스트 밖, 자동 매수 하루 횟수 초과 → 주문 모듈(order_service)이 차단.
 - 일일 손실 2% 도달 → 리스크 점검이 신규 매수를 막는다. 청산은 계속한다.
-- 월간 손실 6% 도달, 3회 연속 오류 → 자동 모드를 끄고(강등) 알린다.
+- 월간 손실 6% 도달, 3회 연속 오류 → 자동 모드를 끄고(강등) 알린다. 월간 한도에 걸린 달에는 다시 켤 수 없다.
 - 가격이 지연(stale)이거나 오늘 봉이 없거나 전일 종가 대비 max_gap_pct 이상 튀면 → 그 전략은 이번 주기 건너뜀.
 - 모든 판단·체결·차단·건너뜀을 journal/auto/날짜.jsonl 에 남긴다.
 결과는 과거·모의 성과이며 미래 수익을 보장하지 않는다.
@@ -71,12 +71,26 @@ class AutoTrader:
                     raise OrderBlocked("켜진 전략이 없어요. 전략을 먼저 등록하세요.")
                 if self.orders.settings()["kill_switch"]:
                     raise OrderBlocked("kill switch가 켜져 있어요. 먼저 끄세요.")
+                self._check_month_loss()
                 s["downgraded"] = None
                 self._state({"errors": 0})
             s["enabled"] = on
             self._save(s)
             self._log("auto_enabled" if on else "auto_disabled", {"by": "user"})
         return self.status()
+
+    def _check_month_loss(self) -> None:
+        """월간 손실 한도(6%)에 걸린 달에는 자동 모드를 다시 켤 수 없다 (전략 점검 모드). 확인 못 하면 막는다."""
+        try:
+            acc = self.account()
+        except Exception as exc:
+            raise OrderBlocked(f"계좌 손실 상태를 확인하지 못해 자동 모드를 켜지 않아요 ({_err(exc)}).")
+        eq = acc.get("equity_krw")
+        if not eq:
+            raise OrderBlocked("계좌 평가액을 확인하지 못해 자동 모드를 켜지 않아요.")
+        if acc.get("month_loss_krw", 0) >= eq * risk.LIMITS["monthly_loss_pct"] / 100:
+            raise OrderBlocked(f"이번 달 실현 손실 {acc['month_loss_krw']:,.0f}원이 월간 한도 6%에 도달해 "
+                               "다음 달까지 자동 모드를 켤 수 없어요 (전략 점검 모드).")
 
     def update_settings(self, max_auto_buys_per_day: int, entry_window_min: int, max_gap_pct: float) -> dict:
         if not 1 <= max_auto_buys_per_day <= 20:
