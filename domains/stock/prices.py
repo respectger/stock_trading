@@ -410,6 +410,32 @@ class PublicProvider:
         first = ds_[0] if isinstance(ds_, (list, tuple)) else ds_
         return str(first)[:10]
 
+    @staticmethod
+    def macro_series(series_id: str, days: int = 120) -> tuple[list[tuple[str, float]], str]:
+        """(관측값, 출처). FRED 공개 CSV(키 없음) 먼저, 안 되면 yfinance 대체 종목(있는 지표만)."""
+        import requests
+        from domains.stock import macro as mc
+        start = (datetime.now(KST).date() - timedelta(days=days)).isoformat()
+        try:
+            r = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv", params={"id": series_id, "cosd": start},
+                             timeout=(5, 10), headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            obs = mc.parse_csv(r.text)
+            if obs:
+                return obs, mc.SOURCE
+            err: Exception = ValueError("FRED 빈 응답")
+        except Exception as exc:
+            err = exc
+        alt = mc.YF_FALLBACK.get(series_id)
+        if not alt:
+            raise err
+        import yfinance as yf
+        df = yf.Ticker(alt).history(start=start, interval="1d", auto_adjust=False)
+        obs = [(idx.date().isoformat(), float(v)) for idx, v in zip(df.index, df["Close"]) if v == v]
+        if not obs:
+            raise err
+        return obs, f"yfinance {alt} (FRED 대신, 보조 출처)"
+
     def flows(self, ticker: str, market: str) -> list[dict]:
         """국내 종목 투자자별 일별 순매수 원본 행 (네이버 증권 모바일). 미국은 빈 목록."""
         if market != "KR":

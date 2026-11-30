@@ -23,6 +23,7 @@ from domains.stock import journal as jr
 from domains.stock import finder
 from domains.stock import disclosures as disc_mod
 from domains.stock import flows as flows_mod
+from domains.stock import macro as macro_mod
 from domains.stock.sector import SOURCES as SECTOR_SOURCES, SectorService
 from domains.stock import card as card_mod
 from domains.stock import indicators as ind
@@ -362,8 +363,11 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         cached = cache.read(key, None)
         now = time.time()
         today = now_fn().astimezone(mk.KST).date()
+        failed = cache.read(f"{key}_fail", None)
         if cached and now - cached["ts"] < 3600:
             out = cached["out"]
+        elif failed and now - failed["ts"] < 600 and not cached:   # 실패 직후 10분은 다시 묻지 않음 (화면 느려짐 방지)
+            return failed["out"]
         else:
             try:
                 got = fn(ticker, market)
@@ -384,12 +388,84 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 msg = str(exc).strip().splitlines()[0][:120] if str(exc).strip() else type(exc).__name__
                 if cached:
                     out = {**cached["out"], "stale": True, "error": msg}
+                    cache.write(key, {"ts": now - 3000, "out": cached["out"]})   # 10분 뒤 다시 시도
                 else:
-                    return {"ok": False, "text": f"공시 확인 불가 ({msg})", "source": disc_mod.SOURCE.get(market)}
+                    fail = {"ok": False, "text": f"공시 확인 불가 ({msg})", "source": disc_mod.SOURCE.get(market)}
+                    cache.write(f"{key}_fail", {"ts": now, "out": fail})
+                    return fail
             else:
                 cache.write(key, {"ts": now, "out": out})
         a = disc_mod.assess(out["items"], today, earnings_date=out.get("earnings_date"), style=style)
         return {**out, "assess": a, "text": disc_mod.describe(a)}
+
+    macro_lock = threading.Lock()
+    macro_busy = threading.Event()
+
+    def _macro_fetch() -> dict:
+        """지표를 동시에 받는다 (하나가 느려도 전체가 오래 걸리지 않게)."""
+        from concurrent.futures import ThreadPoolExecutor
+        fn = prices.provider.macro_series
+        stats, errors, srcs = {}, [], set()
+
+        def one(sid):
+            try:
+                obs, src = fn(sid)
+                return sid, macro_mod.stat(obs), src, None
+            except Exception as exc:
+                return sid, None, None, type(exc).__name__
+
+        with ThreadPoolExecutor(max_workers=len(macro_mod.SERIES)) as ex:
+            for sid, st_, src, err in ex.map(one, list(macro_mod.SERIES)):
+                if st_:
+                    stats[sid] = {**st_, "source": src}
+                    srcs.add(src)
+                else:
+                    errors.append(f"{sid} ({err or '빈 값'})")
+        if not stats:
+            return {"ok": False, "text": f"매크로 확인 불가 ({', '.join(errors[:3])})", "source": macro_mod.SOURCE}
+        rg = macro_mod.regime(stats)
+        rows = [{"id": k, "name": macro_mod.label(k, v["source"]), "date": v["date"], "value": v["value"],
+                 "text": macro_mod.fmt(k, v["value"]), "chg20": v["chg20"], "chg20_pct": v["chg20_pct"],
+                 "source": v["source"]} for k, v in stats.items()]
+        return {"ok": True, "rows": rows, "regime": rg, "errors": errors, "source": " / ".join(sorted(srcs)),
+                "text": f"시장 환경 {rg['label']}" + (f": {', '.join(rg['why'])}" if rg["why"] else ""),
+                "fetched_at": datetime.now(mk.KST).isoformat(timespec="seconds")}
+
+    def macro_snapshot(wait: bool = True) -> dict:
+        """매크로 + 시장 환경. 성공 6시간, 실패 30분 캐시.
+        wait=False(신호 카드)면 네트워크를 기다리지 않고 저장된 값만 쓰고, 오래됐으면 뒤에서 새로 받는다."""
+        if getattr(prices.provider, "macro_series", None) is None:
+            return {"ok": False, "text": "매크로 확인 불가 (제공자 미지원)", "source": None}
+        cached = cache.read("macro_snapshot", None)
+        ttl = 6 * 3600 if cached and cached["out"].get("ok") else 1800
+        if cached and time.time() - cached["ts"] < ttl:
+            return cached["out"]
+
+        def refresh() -> dict:
+            with macro_lock:
+                c2 = cache.read("macro_snapshot", None)
+                if c2 and time.time() - c2["ts"] < 60:     # 다른 요청이 방금 받았음
+                    return c2["out"]
+                out = _macro_fetch()
+                if not out["ok"] and cached and cached["out"].get("ok"):
+                    out = {**cached["out"], "stale": True, "error": out["text"]}
+                cache.write("macro_snapshot", {"ts": time.time(), "out": out})
+                return out
+
+        if wait:
+            return refresh()
+        if not macro_busy.is_set():
+            macro_busy.set()
+
+            def bg():
+                try:
+                    refresh()
+                finally:
+                    macro_busy.clear()
+            threading.Thread(target=bg, daemon=True).start()
+        if cached:
+            return {**cached["out"], "stale": True}
+        return {"ok": False, "text": "시장 환경(매크로) 아직 안 받음 (브리핑을 만들면 받아요)", "source": macro_mod.SOURCE}
 
     def strength(market: str, bars: list[dict]) -> dict | None:
         """지수 대비 상대강도 (20·60일 수익률 차이, %p). 지수: 국내 코스피, 미국 S&P 500."""
@@ -600,7 +676,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         return card_mod.build(bars, mk.MARKETS[market]["currency"], style, conditions=conditions,
                               buy_cost_pct=buy_c, sell_cost_pct=sell_c, source=(q or {}).get("source"),
                               stale=bool((q or {}).get("stale")), intraday=intraday,
-                              disclosure=disclosures_for(ticker, market, style),
+                              disclosure=disclosures_for(ticker, market, style), macro=macro_snapshot(wait=False),
                               size_fn=lambda e, st_, tg: risk_check(ticker, market, e, st_, tg))
 
     signals.card_fn = lambda r, bars, q: make_card(r["ticker"], r["market"], bars, r.get("style") or "swing",
@@ -1035,6 +1111,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                                 rules=signals.evaluate_all(names()), events=signals.events(200), portfolio=pf,
                                 orders=book.orders(), order_settings=orders_svc.settings(),
                                 orders_today=orders_svc._orders_today(),
+                                macro=macro_snapshot(),
                                 disclosures={(w["ticker"], w["market"]): disclosures_for(w["ticker"], w["market"])
                                              for w in watch if w["market"] in brief_mod.STOCK_MARKETS[market]})
             briefs.write(b["id"], b)
@@ -1071,6 +1148,10 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                     push.send_async("주간 복기", body, "/#journal")
 
     app.state.scheduled_briefs = scheduled_briefs
+
+    @router.get("/macro")
+    def macro_now():
+        return macro_snapshot()
 
     @router.get("/briefs")
     def list_briefs():

@@ -65,7 +65,8 @@ def stock_stats(bars: list[dict]) -> dict:
 
 def build(market: str, now: datetime, *, watch: list[dict], quotes: dict, bars: dict, indexes: dict,
           fx: dict | None, rules: list[dict], events: list[dict], portfolio: dict, orders: list[dict],
-          order_settings: dict, orders_today: int, disclosures: dict | None = None) -> dict:
+          order_settings: dict, orders_today: int, disclosures: dict | None = None,
+          macro: dict | None = None) -> dict:
     """quotes/bars 키는 (ticker, market). indexes 키는 지수 코드 → PriceService 결과(+bars)."""
     local = now.astimezone(MARKETS[market]["tz"])
     if local.weekday() >= 5:
@@ -170,6 +171,13 @@ def build(market: str, now: datetime, *, watch: list[dict], quotes: dict, bars: 
                               "url": None, "source": "yfinance 일정 (보조 출처)"})
 
     summary = []
+    mac = None
+    if macro is not None:
+        mac = ({"ok": True, "rows": macro.get("rows") or [], "regime": macro.get("regime"), "source": macro.get("source"),
+                "fetched_at": macro.get("fetched_at"), "stale": macro.get("stale", False)}
+               if macro.get("ok") else {"ok": False, "text": macro.get("text") or "매크로 확인 불가"})
+        if mac["ok"] and (mac["regime"] or {}).get("level", 0) >= 1:
+            summary.append(f"시장 환경 {mac['regime']['label']}: " + ", ".join(mac["regime"]["why"][:2]))
     risky = [r for r in disc_rows if r["level"] in ("block", "warn")]
     if risky:
         summary.append("주의 공시: " + ", ".join(f"{r['name']} {r['title'][:20]}" for r in risky[:3]))
@@ -201,7 +209,7 @@ def build(market: str, now: datetime, *, watch: list[dict], quotes: dict, bars: 
                    "detail": r.get("detail"), "bar_date": r.get("bar_date")} for r in my_rules],
         "events": [{"at": e["at"], "name": e["name"], "rule": e["rule"], "detail": e["detail"]} for e in recent],
         "risk": risk_rows, "disclaimer": DISCLAIMER,
-        "disclosures": disc_rows, "disclosures_missing": disc_missing,
+        "disclosures": disc_rows, "disclosures_missing": disc_missing, "macro": mac,
     }
 
 
@@ -223,6 +231,10 @@ def _sp(v):
     return "확인 불가" if v is None else f"{v:+.2f}%"
 
 
+def _chg(v):
+    return "확인 불가" if v is None else f"{v:+.2f}"
+
+
 def to_markdown(b: dict) -> str:
     """reports/ 보관용 마크다운 (스킬 형식)."""
     L = [f"# {b['title']} ({b['date']})", "", f"작성: {b['created_at']} (한국시간) · {b['session_note']}", "",
@@ -233,6 +245,17 @@ def to_markdown(b: dict) -> str:
     if b["fx"]:
         f = b["fx"]
         L.append(f"| USD/KRW | {_num(f['rate'], '')} | {_sp(f['change_pct'])} | - | {f['bar_date']} | {f['source']} |")
+    m = b.get("macro")
+    if m and m.get("ok"):
+        rg = m.get("regime") or {}
+        L += ["", f"### 매크로 (시장 환경: {rg.get('label', '확인 불가')})", "| 지표 | 값 | 20일 변화 | 관측일 | 출처 |",
+              "|---|---|---|---|---|"]
+        L += [f"| {r['name']} | {r['text']} | {_chg(r['chg20'])} | "
+              f"{r['date']} | {m['source']} |" for r in m["rows"]]
+        if rg.get("why"):
+            L.append(f"\n근거: {', '.join(rg['why'])}. {rg.get('note', '')}")
+    elif m:
+        L += ["", f"### 매크로: {m.get('text')}"]
     L += ["", "## 3. 관심종목", "| 종목 | 종가 | 전일 | 5일 | 20일 | 거래량(20일 평균 대비) | RSI(14) | 20일선 | 1년 고점 대비 | 봉 날짜 |",
           "|---|---|---|---|---|---|---|---|---|---|"]
     for s in b["stocks"]:

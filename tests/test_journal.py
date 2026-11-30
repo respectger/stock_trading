@@ -80,7 +80,8 @@ def client(tmp_path, monkeypatch):
                      extensions=[lambda a: register(a, provider=Fake(), cache_dir=tmp_path / "cache",
                                                     journal_dir=tmp_path / "journal" / "signals",
                                                     orders_dir=tmp_path / "journal" / "orders",
-                                                    clock=lambda: datetime(2026, 11, 29, 17, 0, tzinfo=KST))])
+                                                    # 모의 주문 기록 시각은 실제 시계라 날짜를 오늘에 맞춤 (자정 넘어 돌리면 깨지던 문제)
+                                                    clock=lambda: datetime.now(KST).replace(hour=17, minute=0))])
     c = TestClient(app)
     assert c.get("/api/journal").status_code == 401
     c.post("/api/login", json={"pin": "2468"})
