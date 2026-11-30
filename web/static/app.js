@@ -461,6 +461,13 @@ const TABS = {
         <p id="au-msg" class="error small" role="alert"></p></div>
       <div class="card"><h2>실계좌 전 검증 게이트 (12절)</h2><div id="au-gate"></div></div>
       <div class="card"><h2>보유 중 (자동)</h2><div id="au-open"></div></div>
+      <div class="card"><h2>검증된 전략 묶음</h2>
+        <p class="muted small">PC에서 <code>scripts/validate_swing.py</code> 로 만든 최신 검증 리포트에서 0단계 게이트를 통과한 후보를,
+          검증한 종목 전체를 대상으로 하나의 전략으로 등록해요. 하루 한 번 어제 종가 신호를 훑고, 대상 종목은 화이트리스트에 들어가요.</p>
+        <div id="bk-out"></div>
+        <div class="two"><input id="bk-pin" type="password" inputmode="numeric" placeholder="등록할 때 PIN">
+          <button id="bk-add" class="small-btn" disabled>등록</button></div>
+        <p id="bk-msg" class="error small" role="alert"></p></div>
       <div class="card"><h2>게이트 통과 전략 찾기</h2>
         <p class="muted small">관심종목(최대 20개) × 기본 전략 8개를 최근 5년으로 백테스트해, 검증·확인 구간이 모두 플러스인 후보만 보여줘요. 1~2분 걸릴 수 있어요.</p>
         <button id="fd-run" class="small-btn">후보 찾기</button><p id="fd-msg" class="muted small"></p>
@@ -520,6 +527,22 @@ const TABS = {
           else await api(`/api/auto/strategies/${b.dataset.sid}`, { method: "PATCH", body: JSON.stringify({ enabled: b.dataset.act === "on" }) });
           await load();
         } catch (err) { alertInline(err.message); }
+      });
+      const showBasket = (b) => {
+        const pick = b.report && b.decision.selected ? b.results.find((r) => r.key === b.decision.selected) : null;
+        $("#bk-add").disabled = !pick; $("#bk-add").dataset.preset = pick ? pick.key : "";
+        $("#bk-out").innerHTML = !b.report ? `<p class="muted small">검증 리포트가 없어요.</p>`
+          : `<p class="small"><b>${esc(b.decision.title)}</b> <span class="muted">(${esc(b.created_at.slice(5, 16).replace("T", " "))} 리포트)</span></p>`
+            + b.results.map((r) => `<div class="muted small">${r.passed ? "✓" : "✗"} 후보 ${esc(r.key)} ${esc(r.label)} · WF ${fmtPct(r.wf_total_pct)} (${r.wf_trades}건) · OOS ${fmtPct(r.oos_pct)} (${r.oos_trades}건) · ${r.stocks}종목</div>`).join("")
+            + `<p class="muted small">과거 성과이며 미래를 보장하지 않아요. 통과 여유가 작으면 모의 기록으로 다시 확인하세요.</p>`;
+      };
+      try { showBasket(await api("/api/auto/baskets/latest")); } catch (err) { $("#bk-msg").textContent = err.message; }
+      $("#bk-add").addEventListener("click", async () => {
+        $("#bk-msg").textContent = "";
+        try {
+          await api("/api/auto/baskets", { method: "POST", body: JSON.stringify({ preset: $("#bk-add").dataset.preset, pin: $("#bk-pin").value }) });
+          $("#bk-pin").value = ""; $("#bk-msg").textContent = "등록했어요. 자동 모드를 켜면 모의로 돌아가요."; await load();
+        } catch (err) { $("#bk-msg").textContent = err.message; }
       });
       const showFinder = (f) => { $("#fd-out").innerHTML = renderFinder(f); };
       try { showFinder(await api("/api/auto/finder")); } catch { /* 처음엔 없음 */ }
@@ -1198,7 +1221,8 @@ function renderAuto(d) {
   const warns = [];
   if (d.kill_switch) warns.push("kill switch가 켜져 있어 자동매매가 멈춰 있어요.");
   if (s.downgraded) warns.push(`자동으로 꺼졌어요 (${esc(s.downgraded.at.slice(5, 16).replace("T", " "))}): ${esc(s.downgraded.reason)}`);
-  const missing = s.strategies.filter((x) => !d.whitelist.includes(`${x.market}:${x.ticker}`));
+  const missing = s.strategies.filter((x) => (x.kind === "basket" ? x.tickers.map((t) => t.ticker) : [x.ticker])
+    .some((t) => !d.whitelist.includes(`${x.market}:${t}`)));
   if (missing.length) warns.push(`화이트리스트에 없는 전략 종목: ${missing.map((x) => esc(x.name)).join(", ")} (설정 탭에서 추가해야 주문돼요)`);
   $("#au-warn").innerHTML = warns.map((w) => `<p class="error small">${w}</p>`).join("");
   $("#s-buys").value = s.max_auto_buys_per_day; $("#s-win").value = s.entry_window_min; $("#s-gap").value = s.max_gap_pct;
@@ -1214,7 +1238,9 @@ function renderAuto(d) {
     <div class="rule"><div class="rule-top"><div><b>${esc(x.name)}</b> <span class="muted small">${esc(x.market)}:${esc(x.ticker)}</span></div>
       <span class="pill ${x.enabled ? "on" : "offpill"}">${x.enabled ? "켜짐" : "꺼짐"}</span></div>
       <div class="small">${esc(x.rule_text)} · 손절 ${x.stop_pct}% · 목표 ${x.target_pct}% · 최대 ${x.max_days}일</div>
-      <div class="muted small">백테스트 검증 ${fmtPct(x.backtest.in_sample_return_pct)} · 확인 ${fmtPct(x.backtest.out_sample_return_pct)} · 거래 ${x.backtest.trades ?? "-"}건 (과거 성과)</div>
+      <div class="muted small">${x.kind === "basket"
+        ? `walk-forward ${fmtPct(x.backtest.wf_total_pct)} (${x.backtest.wf_trades}건) · OOS ${fmtPct(x.backtest.out_sample_return_pct)} (${x.backtest.trades}건) · ${esc(x.backtest.report)} (과거 성과)`
+        : `백테스트 검증 ${fmtPct(x.backtest.in_sample_return_pct)} · 확인 ${fmtPct(x.backtest.out_sample_return_pct)} · 거래 ${x.backtest.trades ?? "-"}건 (과거 성과)`}</div>
       <div class="rule-actions"><button class="secondary small-btn" data-sid="${x.id}" data-act="${x.enabled ? "off" : "on"}">${x.enabled ? "끄기" : "켜기"}</button>
         <button class="secondary small-btn danger" data-sid="${x.id}" data-act="del">삭제</button></div></div>`).join("")
     : `<p class="muted small">전략이 없어요. 아래에서 추가하세요.</p>`;

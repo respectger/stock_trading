@@ -1,6 +1,7 @@
 """주식 도메인 API: 관심종목과 가격 (1단계), 조건 신호 (2단계), 모의 주문 기록 (3단계)."""
 from __future__ import annotations
 
+import json
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,7 @@ from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
 from domains.stock import finder
+from domains.stock import walkforward as wf
 from domains.stock import disclosures as disc_mod
 from domains.stock import flows as flows_mod
 from domains.stock import macro as macro_mod
@@ -88,7 +90,7 @@ class KillBody(BaseModel):
 
 
 class OrderSettingsBody(BaseModel):
-    whitelist: list[str] = Field(default_factory=list, max_length=50)
+    whitelist: list[str] = Field(default_factory=list, max_length=300)   # 전략 묶음 100종목 + 여유
     max_orders_per_day: int = 3
 
 
@@ -158,6 +160,11 @@ class AutoSettingsBody(BaseModel):
 
 class AutoStrategyBody(BacktestBody):
     pass
+
+
+class AutoBasketBody(BaseModel):
+    preset: str = Field(pattern="^[A-Z]$")
+    pin: str = Field(default="", max_length=32)
 
 
 class FinderBody(BaseModel):
@@ -1316,6 +1323,54 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                                      {**report["metrics"], "id": report["id"], "data": report["data"]})
         except (OrderBlocked, ValueError) as exc:
             raise HTTPException(400, str(exc))
+
+    strategy_dir = (Path(reports_dir).parent if reports_dir else ROOT / "reports") / "strategy"
+
+    def latest_validation() -> tuple[dict | None, str | None]:
+        files = sorted(strategy_dir.glob("swing_*.json")) if strategy_dir.exists() else []
+        if not files:
+            return None, None
+        return json.loads(files[-1].read_text(encoding="utf-8")), files[-1].name
+
+    @router.get("/auto/baskets/latest")
+    def basket_latest():
+        """최신 스윙 전략 검증 리포트 요약 (scripts/validate_swing.py 결과)."""
+        rep, name = latest_validation()
+        if rep is None:
+            return {"report": None}
+        return {"report": name, "created_at": rep["meta"]["created_at"], "decision": rep["decision"],
+                "results": [{"key": r["key"], "label": r["label"], "passed": r["passed"], "rule_text": r["rule_text"],
+                             "wf_total_pct": r["wf_total_pct"], "wf_trades": r["wf_trades"],
+                             "oos_pct": r["oos"]["result"]["avg_return_pct"], "oos_trades": r["oos"]["result"]["trades"],
+                             "stocks": len(r["oos"]["result"].get("per_stock") or [])} for r in rep["results"]]}
+
+    @router.post("/auto/baskets")
+    def basket_add(body: AutoBasketBody):
+        """검증된 전략 묶음 등록. PIN 확인 후 대상 종목을 화이트리스트에 넣는다 (사용자가 직접 승인)."""
+        if app.state.auth.locked_seconds():
+            raise HTTPException(429, "PIN을 너무 많이 틀렸어요. 잠시 후 다시 시도하세요.")
+        if not app.state.auth.check_pin(body.pin):
+            raise HTTPException(400, "등록하려면 PIN이 필요해요 (대상 종목을 화이트리스트에 넣어요).")
+        rep, name = latest_validation()
+        if rep is None:
+            raise HTTPException(400, "검증 리포트가 없어요. 먼저 scripts/validate_swing.py 를 실행하세요.")
+        check = next((r for r in rep["results"] if r["key"] == body.preset), None)
+        preset = next((p for p in wf.STRATEGIES if p["key"] == body.preset), None)
+        if check is None or preset is None:
+            raise HTTPException(400, f"리포트에 후보 {body.preset}가 없어요.")
+        d = rep["decision"]
+        params = d["params"] if d.get("selected") == body.preset else {
+            "stop_pct": check["oos"]["chosen"]["stop_pct"], "target_pct": check["oos"]["chosen"]["target_pct"],
+            "max_days": check["base"]["max_days"]}
+        tickers = check["oos"]["result"].get("per_stock") or []
+        try:
+            strat = auto.add_basket(preset, check, tickers, params, name)
+            cur = orders_svc.settings()
+            orders_svc.update_settings(cur["whitelist"] + [f"KR:{t['ticker']}" for t in strat["tickers"]],
+                                       cur["max_orders_per_day"])
+        except OrderBlocked as exc:
+            raise HTTPException(400, str(exc))
+        return strat
 
     @router.patch("/auto/strategies/{sid}")
     def auto_toggle(sid: str, body: AutoTogglePatch):

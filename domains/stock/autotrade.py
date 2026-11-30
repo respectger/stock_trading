@@ -128,6 +128,42 @@ class AutoTrader:
             self._log("auto_strategy_added", {"strategy": strat})
         return strat
 
+    def add_basket(self, preset: dict, check: dict, tickers: list[dict], params: dict, report: str) -> dict:
+        """검증된 전략 묶음 (2026-11-30 사용자 결정: 후보 B × 검증한 100종목).
+
+        check: walkforward.validate 결과. 게이트(passed)를 통과한 것만 받는다.
+        종목마다 따로 등록하지 않고 하나의 전략으로 두며, 하루 한 번 모든 종목의 어제 종가 신호를 훑는다.
+        """
+        if not check.get("passed"):
+            raise OrderBlocked(f"검증 리포트에서 후보 {preset['key']}가 0단계 게이트를 통과하지 않아 등록할 수 없어요.")
+        if not tickers:
+            raise OrderBlocked("검증 리포트에 대상 종목이 없어요.")
+        stop, target = float(params["stop_pct"]), float(params["target_pct"])
+        if target / stop < risk.LIMITS["min_rr"]:
+            raise OrderBlocked(f"목표/손절 비율 {target / stop:.2f}가 최소 R:R보다 작아요.")
+        with self._lock:
+            s = self.settings()
+            if len(s["strategies"]) >= MAX_STRATEGIES:
+                raise OrderBlocked(f"전략은 최대 {MAX_STRATEGIES}개까지예요.")
+            if any(x.get("kind") == "basket" and x.get("preset") == preset["key"] for x in s["strategies"]):
+                raise OrderBlocked(f"후보 {preset['key']} 묶음은 이미 등록돼 있어요.")
+            strat = {
+                "id": secrets.token_hex(4), "kind": "basket", "preset": preset["key"], "market": "KR",
+                "ticker": f"{len(tickers)}종목", "name": f"후보 {preset['key']} 묶음 ({preset['label']})",
+                "tickers": [{"ticker": t["ticker"], "name": t.get("name") or t["ticker"]} for t in tickers],
+                "rule": preset["rule"], "rule_text": cond.describe(preset["rule"], "KRW"),
+                "stop_pct": stop, "target_pct": target, "max_days": int(params["max_days"]),
+                "enabled": True, "created_at": self._ts(), "last_signal_bars": {},
+                "backtest": {"wf_total_pct": check.get("wf_total_pct"), "wf_trades": check.get("wf_trades"),
+                             "out_sample_return_pct": (check.get("oos") or {}).get("result", {}).get("avg_return_pct"),
+                             "trades": (check.get("oos") or {}).get("result", {}).get("trades"), "report": report},
+            }
+            s["strategies"].append(strat)
+            self._save(s)
+            self._log("auto_basket_added", {"strategy": {k: v for k, v in strat.items() if k != "tickers"},
+                                            "tickers": [t["ticker"] for t in strat["tickers"]]})
+        return strat
+
     def set_strategy(self, sid: str, enabled: bool) -> dict:
         with self._lock:
             s = self.settings()
@@ -155,8 +191,9 @@ class AutoTrader:
     def positions(self) -> list[dict]:
         return self.store.read("auto_positions", []) or []
 
-    def _open_pos(self, sid: str) -> dict | None:
-        return next((p for p in self.positions() if p["strategy_id"] == sid and p["status"] == "open"), None)
+    def _open_pos(self, sid: str, ticker: str | None = None) -> dict | None:
+        return next((p for p in self.positions() if p["strategy_id"] == sid and p["status"] == "open"
+                     and (ticker is None or p["ticker"] == ticker)), None)
 
     def _state(self, update: dict | None = None) -> dict:
         st = self.store.read("auto_state", {}) or {}
@@ -214,7 +251,8 @@ class AutoTrader:
                 self._log("auto_error", {"where": "account", "error": _err(exc)})
             for st in [x for x in s["strategies"] if x["enabled"]]:
                 try:
-                    results.append(self._run_strategy(st, now, s))
+                    results.append(self._run_basket(st, now, s) if st.get("kind") == "basket"
+                                   else self._run_strategy(st, now, s))
                 except Exception as exc:
                     errors += 1
                     self._log("auto_error", {"strategy_id": st["id"], "error": _err(exc)})
@@ -225,6 +263,60 @@ class AutoTrader:
             if n >= ERROR_LIMIT:
                 self._downgrade(f"{n}회 연속 오류가 나서 멈췄어요. 기록을 확인하세요.")
             return {"ran": True, "results": results}
+
+    def _run_basket(self, st: dict, now: datetime, s: dict) -> dict:
+        """묶음: 하루 한 번 모든 종목의 어제 종가 신호를 훑고(공개 시세 일봉만, 토스 호출 없음),
+        이후 주기에는 보유 종목과 오늘 신호 난 종목만 종목 전략과 같은 규칙(_run_strategy)으로 처리한다."""
+        sess = self.session("KR", now)
+        if sess["state"] != "open":
+            return {"strategy_id": st["id"], "action": "wait", "detail": sess["label"]}
+        today = now.astimezone(MARKETS["KR"]["tz"]).date().isoformat()
+        key = f"scan_{st['id']}"
+        scan = self._state().get(key) or {}
+        if scan.get("date") != today:
+            scan = self._scan(st, today)
+            self._state({key: scan})
+        names = {t["ticker"]: t["name"] for t in st["tickers"]}
+        held = [p["ticker"] for p in self.positions() if p["strategy_id"] == st["id"] and p["status"] == "open"]
+        fresh = [t for t, bar in scan.get("hits", {}).items()
+                 if t not in held and (st.get("last_signal_bars") or {}).get(t) != bar]
+        out = []
+        for t in held + fresh:
+            sub = {**st, "ticker": t, "name": names.get(t, t),
+                   "last_signal_bar": (st.get("last_signal_bars") or {}).get(t)}
+            try:
+                r = self._run_strategy(sub, now, s)
+                if t in fresh and r["action"] == "none":      # 다시 계산해도 신호가 아니면 오늘은 다시 묻지 않음
+                    self._mark_signal(sub, scan["hits"][t])
+                out.append(r)
+            except Exception as exc:
+                self._log("auto_error", {"strategy_id": st["id"], "ticker": t, "error": _err(exc)})
+                out.append({"strategy_id": st["id"], "ticker": t, "action": "error", "detail": _err(exc)})
+        if any(r["action"] == "error" for r in out) and not any(r["action"] != "error" for r in out):
+            raise RuntimeError("묶음 종목 처리가 모두 실패했어요: " + out[0]["detail"])
+        detail = (f"{today} 신호 {len(scan.get('hits', {}))}종목 (훑음 {scan.get('scanned', 0)}/{len(st['tickers'])}) · "
+                  f"보유 {len(held)}종목")
+        return {"strategy_id": st["id"], "action": "basket", "detail": detail, "items": out}
+
+    def _scan(self, st: dict, today: str) -> dict:
+        hits, failed = {}, []
+        for t in st["tickers"]:
+            try:
+                bars, _ = self.prices.public_bars(t["ticker"], "KR")
+            except Exception:
+                bars = []
+            done = [b for b in bars if b["date"] < today]          # 오늘 진행 중인 봉은 쓰지 않음 (룩어헤드 금지)
+            if len(done) < 2:
+                failed.append(t["ticker"])
+                continue
+            sig = bt.entry_signals(bt.statuses(st["rule"], done, "KRW"))
+            if sig[-1]:
+                hits[t["ticker"]] = done[-1]["date"]
+        scan = {"date": today, "hits": hits, "scanned": len(st["tickers"]) - len(failed), "failed": failed[:20]}
+        self._log("auto_basket_scan", {"strategy_id": st["id"], **scan})
+        if len(failed) > len(st["tickers"]) / 2:
+            self._event(st, "skip", f"{today} 일봉을 {len(failed)}종목에서 못 받아 신호 일부를 확인하지 못했어요 (데이터 지연).")
+        return scan
 
     def _run_strategy(self, st: dict, now: datetime, s: dict) -> dict:
         t, m = st["ticker"], st["market"]
@@ -241,7 +333,7 @@ class AutoTrader:
         today = local.date().isoformat()
         if not bars or bars[-1]["date"] != today:
             return self._skip(st, "오늘 일봉이 아직 없어(데이터 지연) 이번 주기는 주문하지 않아요.")
-        pos = self._open_pos(st["id"])
+        pos = self._open_pos(st["id"], st["ticker"] if st.get("kind") == "basket" else None)
         if pos:  # 청산은 가격 이상치 점검보다 먼저 (자본 보존: 손절이 막히지 않게)
             return self._maybe_exit(st, pos, price, q, bars)
         prev_close = bars[-2]["close"] if len(bars) >= 2 else None
@@ -256,7 +348,7 @@ class AutoTrader:
         sig_bar = completed[-1]["date"]
         if st.get("last_signal_bar") == sig_bar:
             return {"strategy_id": st["id"], "action": "none", "detail": f"{sig_bar} 신호는 이미 처리함"}
-        self._mark_signal(st["id"], sig_bar)
+        self._mark_signal(st, sig_bar)
         opened = local.replace(hour=info["open"].hour, minute=info["open"].minute, second=0, microsecond=0)
         mins = (local - opened).total_seconds() / 60
         if mins > s["entry_window_min"]:
@@ -319,19 +411,23 @@ class AutoTrader:
                                        f"손익 {pos['pnl_krw']:,.0f}원 ({pos['return_pct']:+.2f}%)", push=True)
 
     # ---------- 기록 ----------
-    def _mark_signal(self, sid: str, bar: str) -> None:
+    def _mark_signal(self, st: dict, bar: str) -> None:
         s = self.settings()
         for x in s["strategies"]:
-            if x["id"] == sid:
-                x["last_signal_bar"] = bar
+            if x["id"] == st["id"]:
+                if x.get("kind") == "basket":
+                    x.setdefault("last_signal_bars", {})[st["ticker"]] = bar
+                else:
+                    x["last_signal_bar"] = bar
         self._save(s)
 
     def _skip(self, st: dict, detail: str) -> dict:
         """같은 사유가 계속되면 기록은 한 번만 남긴다."""
         state = self._state()
         last = state.get("last_skip", {})
-        if last.get(st["id"]) != detail:
-            last[st["id"]] = detail
+        k = f"{st['id']}:{st['ticker']}"
+        if last.get(k) != detail:
+            last[k] = detail
             self._state({"last_skip": last})
             self._event(st, "skip", detail)
         return {"strategy_id": st["id"], "action": "skip", "detail": detail}
