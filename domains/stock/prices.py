@@ -99,6 +99,29 @@ def _dart_error(r) -> str:
         return "DART 고유번호 파일을 받지 못했어요"
 
 
+def _naver_kr_by_marcap(pages: int = 2) -> dict[str, float]:
+    """네이버 증권 모바일 시가총액 순위 (코스피·코스닥 각 pages×100종목). {종목코드: 시가총액 또는 순위 점수}."""
+    import requests
+    out: dict[str, float] = {}
+    for mkt in ("KOSPI", "KOSDAQ"):
+        for page in range(1, pages + 1):
+            r = requests.get(f"https://m.stock.naver.com/api/stocks/marketValue/{mkt}",
+                             params={"page": page, "pageSize": 100}, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            body = r.json()
+            items = body.get("stocks") if isinstance(body, dict) else body
+            if not isinstance(items, list):
+                items = next((v for v in (body.values() if isinstance(body, dict) else []) if isinstance(v, list)), [])
+            for i, it in enumerate(items):
+                code = str(it.get("itemCode") or it.get("code") or it.get("symbolCode") or "")
+                if not code:
+                    continue
+                mv = _clean(str(it.get("marketValue") or "").replace(",", ""))
+                # 시가총액 글자를 못 읽으면 순위로 대신 (정렬에만 쓰고 화면 수치로는 쓰지 않음)
+                out[code] = mv if mv else float(10_000 - (page - 1) * 100 - i)
+    return out
+
+
 def _find_key(obj, key: str, depth: int = 0):
     """JSON 안에서 key(소문자 비교)의 첫 문자열/숫자 값을 찾는다."""
     if depth > 6:
@@ -268,7 +291,9 @@ class PublicProvider:
             today = datetime.now(KST).date().isoformat()
             key = f"universe_{market}"
             cached = self.cache.read(key, None)
-            if cached and cached.get("date") == today:
+            # 예전 국내 목록에는 시가총액이 없어서 다시 받는다
+            old_kr = market == "KR" and cached and cached.get("rows") and "marcap" not in cached["rows"][0]
+            if cached and cached.get("date") == today and not old_kr:
                 return cached
             try:
                 out = self._kr_universe() if market == "KR" else self._us_universe()
@@ -277,6 +302,26 @@ class PublicProvider:
                     return {**cached, "stale": True}
                 raise
             out = {**out, "date": today, "fetched_at": datetime.now(KST).isoformat(timespec="seconds")}
+            rows = out.get("rows") or []
+            missing = sum(1 for r in rows if r.get("amount") is None) / max(1, len(rows))
+            if missing > 0.5:
+                # 장중엔 거래대금이 비어 오기도 한다: 좋은 이전 목록이 있으면 그걸 쓰고, 덮어쓰지 않는다
+                if cached and not cached.get("partial"):
+                    return {**cached, "stale": True}
+                if market == "KR":
+                    try:
+                        top = _naver_kr_by_marcap()
+                    except Exception:
+                        top = {}
+                    if top:
+                        # KRX 목록의 이름·소속부(관리종목 판별)는 그대로 두고 시가총액만 네이버 값으로 채운다
+                        for r in rows:
+                            if r["ticker"] in top and r.get("marcap") is None:
+                                r["marcap"] = top[r["ticker"]]
+                        return {**out, "partial": True, "source": out["source"] +
+                                " · 장중이라 거래대금 비어 있음 → 네이버 증권 시가총액 순으로 대신 고름"}
+                return {**out, "partial": True,
+                        "source": out["source"] + " · 거래대금 비어 있음(장중) → 시가총액 순으로 대신 고름"}
             self.cache.write(key, out)
             return out
 
@@ -397,6 +442,70 @@ class PublicProvider:
         items = [x for x in ds.normalize_us(r.json(), cik) if x["date"] >= since]
         return {"items": items, "source": ds.SOURCE["US"]}
 
+    def fundamentals(self, ticker: str, market: str) -> dict:
+        """재무 요약 원자료. 국내 DART(키 필요) + KRX 시가총액, 미국 yfinance 종목 정보."""
+        from domains.stock import fundamentals as fd
+        if market == "US":
+            import yfinance as yf
+            info = yf.Ticker(ticker).get_info() or {}
+            if not info:
+                raise ValueError("yfinance 종목 정보가 비어 있어요")
+            return {"summary": fd.summarize_us(info), "period": "최근 12개월·최근 분기 (yfinance 기준)",
+                    "source": fd.SOURCE["US"]}
+        import requests
+        from core.config import get_secret
+        key = get_secret("DART_API_KEY")
+        if not key:
+            raise KeyError("DART_API_KEY 없음 (.env에 넣으면 켜져요)")
+        try:
+            return self._dart_fundamentals(ticker, key)
+        except requests.RequestException as exc:
+            code = getattr(getattr(exc, "response", None), "status_code", None)
+            raise ValueError(f"DART 연결 실패 ({type(exc).__name__}{f' HTTP {code}' if code else ''})") from None
+
+    def _dart_fundamentals(self, ticker: str, key: str) -> dict:
+        import requests
+        from domains.stock import fundamentals as fd
+        corp = self._dart_corp_code(ticker, key)
+        if not corp:
+            raise ValueError("DART 고유번호를 찾지 못했어요")
+
+        def get(year: int, code: str):
+            r = requests.get("https://opendart.fss.or.kr/api/fnlttSinglAcnt.json", timeout=15, params={
+                "crtfc_key": key, "corp_code": corp, "bsns_year": str(year), "reprt_code": code})
+            r.raise_for_status()
+            b = r.json()
+            if b.get("status") == "013":
+                return None
+            if b.get("status") != "000":
+                raise ValueError(f"DART 응답 {b.get('status')}: {str(b.get('message'))[:80]}")
+            return fd.parse_dart(b.get("list") or [])
+
+        y = datetime.now(KST).year
+        annual = alabel = None
+        for yr in (y - 1, y - 2):
+            annual = get(yr, "11011")
+            if annual:
+                alabel = f"{yr} 사업보고서 ({annual['fs']})"
+                break
+        quarter = qlabel = None
+        for yr, code in ((y, "11014"), (y, "11012"), (y, "11013"), (y - 1, "11014")):
+            quarter = get(yr, code)
+            if quarter:
+                qlabel = f"{yr} {fd.REPORTS[code]} ({quarter['fs']})"
+                break
+        if not annual and not quarter:
+            raise ValueError("DART 재무 데이터가 없어요")
+        marcap = None
+        try:
+            row = next((r for r in self.universe("KR")["rows"] if r["ticker"] == ticker), None)
+            marcap = (row or {}).get("marcap")
+        except Exception:
+            marcap = None
+        return {"summary": fd.summarize_kr(annual, quarter, marcap),
+                "period": " / ".join(x for x in (alabel, qlabel) if x),
+                "source": fd.SOURCE["KR"] + ("" if marcap else " (시가총액 확인 불가 → PER·PBR 없음)")}
+
     @staticmethod
     def earnings_date(ticker: str, market: str) -> str | None:
         """다음 실적 발표 예정일. 미국만 (yfinance 일정, 보조 출처). 국내는 공개 일정 출처가 없어 None."""
@@ -468,7 +577,8 @@ class PublicProvider:
         for _, r in df.iterrows():
             rows.append({"ticker": str(r.get("Code")), "name": str(r.get("Name")),
                          "close": _clean(r.get("Close")), "amount": _clean(r.get("Amount")),
-                         "dept": str(r.get("Dept") or ""), "segment": str(r.get("Market") or "")})
+                         "dept": str(r.get("Dept") or ""), "segment": str(r.get("Market") or ""),
+                         "marcap": _clean(r.get("Marcap"))})
         return {"rows": rows, "source": "FinanceDataReader StockListing('KRX') (KRX 상장 목록, 마지막 거래일 기준)"}
 
     @staticmethod

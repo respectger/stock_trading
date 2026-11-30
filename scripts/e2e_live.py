@@ -37,6 +37,18 @@ OUT = ROOT / "reports" / "e2e"
 results: list[tuple[str, bool, str]] = []
 
 
+def _naver_top_diag() -> str:
+    """국내 장중 목록 대체(네이버 시가총액 순위) 응답 모양 (실패 진단용)."""
+    try:
+        r = requests.get("https://m.stock.naver.com/api/stocks/marketValue/KOSPI", params={"page": 1, "pageSize": 3},
+                         timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+        b = r.json()
+        first = (b.get("stocks") or [None])[0] if isinstance(b, dict) else (b[0] if b else None)
+        return f" · 네이버 HTTP {r.status_code} 키 {list(b)[:8] if isinstance(b, dict) else type(b).__name__} 첫 행 {str(first)[:300]}"
+    except Exception as exc:
+        return f" · 네이버 진단 실패 {type(exc).__name__}"
+
+
 def check(name: str, ok: bool, detail: str = "") -> bool:
     results.append((name, bool(ok), detail))
     print(f"[{'OK' if ok else 'FAIL'}] {name}{' · ' + detail if detail else ''}", flush=True)
@@ -363,6 +375,19 @@ def run(s: requests.Session, pin: str) -> None:
         card_ = ((j(s.get(f"{BASE}/api/stocks/{m_}/{t_}")).get("cards") or {}).get("swing") or {})
         check(f"신호 카드에 공시 반영 {m_}:{t_}", bool(dc.get("ok")) and bool(card_.get("data_limits")),
               f"{card_.get('decision')} · 한계 {len(card_.get('data_limits') or [])}개")
+    # ---- 재무·밸류 (국내 DART 키 필요, 미국 yfinance 키 없음) ----
+    for m_, t_ in (("KR", "005930"), ("US", "AAPL")):
+        raw_ = s.get(f"{BASE}/api/stocks/{m_}/{t_}", timeout=120)
+        fu = (j(raw_).get("fundamentals") or {})
+        dart_ = os.environ.get("DART_API_KEY", "")
+        if dart_ and dart_ in raw_.text:
+            check(f"재무 {m_}:{t_} 응답에 비밀 값 없음", False, "응답에 키가 들어 있어요")
+        if m_ == "KR" and not dart_:
+            check(f"재무 {m_}:{t_} (키 없음 안내)", not fu.get("ok") and bool(fu.get("missing_key")), str(fu.get("text")))
+            continue
+        sm = fu.get("summary") or {}
+        check(f"재무 {m_}:{t_} (실데이터)", bool(fu.get("ok")) and sm.get("per") is not None,
+              f"{fu.get('text')} · {fu.get('period')} · 출처 {fu.get('source')}")
     # ---- 매크로 (FRED 공개 CSV, 키 없음) ----
     mc_ = j(s.get(f"{BASE}/api/macro", timeout=120))
     rows_ = mc_.get("rows") or []
@@ -381,7 +406,9 @@ def run(s: requests.Session, pin: str) -> None:
         check(f"스크리닝 {m} (목록·필터·일봉)", sr.ok and sd["universe"]["after_filter"] > 0 and sd["scanned"] > 0
               and sd["no_data"] < sd["scanned"],
               (f"전체 {sd['universe']['total']} → 필터 {sd['universe']['after_filter']} → 훑음 {sd['scanned']}, "
-               f"후보 스윙 {sd['counts']['swing']}·단기 {sd['counts']['short']}") if sr.ok else sr.text[:120])
+               f"후보 스윙 {sd['counts']['swing']}·단기 {sd['counts']['short']} · 제외 {sd['universe'].get('excluded')}"
+               f" · 목록 {sd['universe'].get('source')}" + (_naver_top_diag() if m == "KR" and sd.get("scanned") == 0 else ""))
+              if sr.ok else sr.text[:120])
         if sr.ok and sd["candidates"]:
             c0 = sd["candidates"][0]
             check(f"스크리닝 {m} 후보 카드 (손절<진입<목표, 반증)", c0["stop"] < c0["entry"] < c0["target"] and bool(c0["falsify"]))

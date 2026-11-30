@@ -1425,6 +1425,22 @@ function discBox(x) {
     <p class="muted small">출처 ${esc(x.source || "-")} · ${hhmm(x.fetched_at)} 조회${x.stale ? " (이전 값)" : ""}. 분류는 제목 규칙이라 틀릴 수 있어요. 원문을 확인하세요.</p>`;
 }
 
+function fundBox(x, cur) {
+  if (!x || !x.ok) return `<p class="muted small">${esc((x && x.text) || "재무 확인 불가")}</p>`;
+  const s = x.summary || {}, a = x.assess || {};
+  const f = (v, d = 1, u = "") => (v == null ? "확인 불가" : v.toFixed(d) + u);
+  const sg = (v) => (v == null ? "확인 불가" : `<span class="${dirClass(v)}">${v > 0 ? "+" : ""}${v.toFixed(1)}%</span>`);
+  const big = (v) => (v == null ? "확인 불가" : cur === "KRW" ? `${Math.round(v / 1e8).toLocaleString("ko-KR")}억원` : `$${(v / 1e9).toFixed(1)}B`);
+  const rows = [["PER", f(s.per)], ["PBR", f(s.pbr, 2)], ["ROE", f(s.roe, 1, "%")], ["영업이익률", f(s.op_margin, 1, "%")],
+    [s.debt_ratio != null ? "부채비율" : "부채/자본", f(s.debt_ratio != null ? s.debt_ratio : s.debt_to_equity, 0, "%")],
+    ["분기 매출 (전년 대비)", sg(s.q_revenue_yoy)], ["분기 영업이익 (전년 대비)", sg(s.q_op_yoy)],
+    ["연간 매출 (전년 대비)", sg(s.revenue_yoy)], ["시가총액", big(s.marcap)]];
+  return `${(a.warn || []).length ? `<p class="small warn">주의: ${esc(a.warn.join(", "))}</p>` : ""}
+    ${(a.good || []).length ? `<p class="small">${esc(a.good.join(", "))}</p>` : ""}
+    ${rows.map(([k, v]) => `<div class="row small"><span>${k}</span><span>${v}</span></div>`).join("")}
+    <p class="muted small">${esc(x.period || "")} · 출처 ${esc(x.source || "-")} · ${hhmm(x.fetched_at)} 조회${x.stale ? " (이전 값)" : ""}. 재무는 근거 중 하나일 뿐이에요.</p>`;
+}
+
 function renderBrief(b) {
   const at = (iso) => (iso ? iso.slice(5, 16).replace("T", " ") : "확인 불가");
   const STATUS_T = { met: "충족", not_met: "미충족", no_data: "데이터 부족", off: "꺼짐" };
@@ -1654,6 +1670,7 @@ async function renderStock(market, ticker) {
             · 기관 <span class="${dirClass(x.institution)}">${x.institution == null ? "-" : `${x.institution > 0 ? "+" : ""}${Math.round(x.institution).toLocaleString("ko-KR")}`}</span></span></div>`).join("")}
           <p class="muted small">단위 주. ${esc(d.flows.summary.from)}~${esc(d.flows.summary.to)} · 출처 ${esc(d.flows.source)} · ${hhmm(d.flows.fetched_at)} 조회${d.flows.stale ? " (이전 값)" : ""}. 수급은 근거 중 하나일 뿐이에요.</p>`
           : `<p class="muted small">${esc((d.flows && d.flows.text) || "수급 확인 불가")}</p>`}</div>` : ""}
+      <div class="card"><h2>재무·밸류</h2>${fundBox(d.fundamentals, d.currency)}</div>
       <div class="card"><h2>공시·실적 일정</h2>${discBox(d.disclosures)}</div>
       <div class="card"><h2>지금 진입한다면 (신호 카드)</h2>
         <p class="muted small">조건 충족과 상관없이, 마지막 봉 기준으로 손절·목표·R:R을 계산해 본 거예요. R:R 1.5 미만이면 '매매 안 함'.</p>
