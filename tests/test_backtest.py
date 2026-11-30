@@ -34,11 +34,13 @@ RULES = [
     {"type": "change_above", "value": 2.0, "n": None}, {"type": "change_below", "value": -2.0, "n": None},
     {"type": "ma_cross_up", "value": None, "n": 20}, {"type": "ma_cross_down", "value": None, "n": 5},
     {"type": "volume_spike", "value": 1.5, "n": 10}, {"type": "rsi_below", "value": 35.0, "n": None},
-    {"type": "rsi_above", "value": 65.0, "n": None},
+    {"type": "rsi_above", "value": 65.0, "n": None}, {"type": "ma_above", "value": None, "n": 30},
+    {"conds": [{"type": "ma_above", "value": None, "n": 60}, {"type": "ma_cross_up", "value": None, "n": 20}]},
+    {"conds": [{"type": "ma_above", "value": None, "n": 120}, {"type": "rsi_below", "value": 45.0, "n": None}]},
 ]
 
 
-@pytest.mark.parametrize("rule", RULES, ids=lambda r: r["type"])
+@pytest.mark.parametrize("rule", RULES, ids=lambda r: r.get("type") or "group")
 def test_statuses_match_live_evaluation(rule):
     # 각 날짜의 판정이 '그날까지 데이터만으로' 앱이 내린 판정과 같아야 한다 (= 미래 데이터 안 씀)
     bars = rand_bars(160, seed=7)

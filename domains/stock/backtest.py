@@ -24,7 +24,12 @@ GRID = (0.7, 1.0, 1.3)   # 손절·목표 주변 값 점검 배율
 
 # ---------- 신호 계산 ----------
 def statuses(rule: dict, bars: list[dict], currency: str) -> list[str]:
-    """각 봉의 종가 시점 판정 (met/not_met/no_data). i번째 값은 bars[:i+1] 만 보고 정한다."""
+    """각 봉의 종가 시점 판정 (met/not_met/no_data). i번째 값은 bars[:i+1] 만 보고 정한다.
+    묶음(conds)은 앱 판정과 같이 하나라도 데이터 부족이면 데이터 부족, 모두 충족이면 충족."""
+    if rule.get("conds"):
+        subs = [statuses(c, bars, currency) for c in rule["conds"]]
+        return ["no_data" if "no_data" in col else "met" if all(x == "met" for x in col) else "not_met"
+                for col in zip(*subs)]
     t, v, n = rule["type"], rule.get("value"), rule.get("n")
     closes = [b["close"] for b in bars]
     out: list[str] = []
@@ -51,7 +56,7 @@ def statuses(rule: dict, bars: list[dict], currency: str) -> list[str]:
             r = (100.0 if avg_g > 0 else 50.0) if avg_l == 0 else 100 - 100 / (1 + avg_g / avg_l)
             out.append("met" if (r <= v if t == "rsi_below" else r >= v) else "not_met")
         return out
-    if t in ("ma_cross_up", "ma_cross_down"):
+    if t in ("ma_cross_up", "ma_cross_down", "ma_above"):
         run = 0.0
         ma: list[float | None] = []
         for i, c in enumerate(closes):
@@ -59,6 +64,8 @@ def statuses(rule: dict, bars: list[dict], currency: str) -> list[str]:
             if i >= n:
                 run -= closes[i - n]
             ma.append(run / n if i >= n - 1 else None)
+        if t == "ma_above":
+            return ["no_data" if m is None else "met" if c > m else "not_met" for c, m in zip(closes, ma)]
         for i, c in enumerate(closes):
             if i == 0 or ma[i] is None or ma[i - 1] is None:
                 out.append("no_data")
