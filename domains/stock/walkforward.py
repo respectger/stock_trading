@@ -65,14 +65,37 @@ def grid(strategy: dict) -> list[tuple[float, float]]:
     return [(x, y) for x, y in out if y / x >= MIN_RR]
 
 
-def prepare(strategy: dict, series: list[dict]) -> list[dict]:
-    """series: [{"ticker","name","bars","currency"}] → 신호를 한 번만 계산해 둔다 (i번째 신호는 i번째 봉까지만 봄)."""
+def regime_allow(index_bars: list[dict], n: int = 200, mode: str = "up"):
+    """시장 국면 필터. 그날 종가 기준 지수가 n일 이동평균 위(up)/아래(down)인 날짜만 신호를 받는다.
+
+    신호는 그날 종가에 나고 진입은 다음 날 시가라, 그날 지수 종가를 써도 룩어헤드가 아니다.
+    지수 데이터가 없는 날(이동평균 계산 전 포함)은 신호를 받지 않는다 (모르면 매매 안 함).
+    """
+    ok, window, total = set(), [], 0.0
+    for b in index_bars:
+        c = b.get("close")
+        if not c:
+            continue
+        window.append(c)
+        total += c
+        if len(window) > n:
+            total -= window.pop(0)
+        if len(window) == n and ((c > total / n) if mode == "up" else (c < total / n)):
+            ok.add(b["date"])
+    return ok.__contains__
+
+
+def prepare(strategy: dict, series: list[dict], allow=None) -> list[dict]:
+    """series: [{"ticker","name","bars","currency"}] → 신호를 한 번만 계산해 둔다 (i번째 신호는 i번째 봉까지만 봄).
+    allow(date) 가 있으면 그 날짜에 난 신호만 남긴다 (시장 국면 필터)."""
     out = []
     for s in series:
         bars = s["bars"]
         if not bars:
             continue
         sig = bt.entry_signals(bt.statuses(strategy["rule"], bars, s.get("currency", "KRW")))
+        if allow is not None:
+            sig = [x and allow(b["date"]) for x, b in zip(sig, bars)]
         out.append({**s, "signals": sig, "dates": [b["date"] for b in bars]})
     return out
 
@@ -91,7 +114,8 @@ def run_window(prepped: list[dict], span: tuple[str, str], *, stop_pct: float, t
         bh = bt.metrics(bt.buy_and_hold(s["bars"], i0, i1, **costs))
         per.append({"ticker": s["ticker"], "name": s.get("name"), "total_return_pct": m.get("total_return_pct"),
                     "mdd_pct": m.get("mdd_pct"), "sharpe": m.get("sharpe"), "cagr_pct": m.get("cagr_pct"),
-                    "trades": m.get("trades", 0), "buy_hold_pct": bh.get("total_return_pct")})
+                    "trades": m.get("trades", 0), "buy_hold_pct": bh.get("total_return_pct"),
+                    "buy_hold_mdd_pct": bh.get("mdd_pct"), "in_market_pct": sim["in_market_days"] / (i1 - i0) * 100})
         trades += sim["trades"]
     return aggregate(per, trades, span)
 
@@ -109,6 +133,8 @@ def aggregate(per: list[dict], trades: list[dict], span: tuple[str, str]) -> dic
         "start": span[0], "end": span[1], "stocks": len(per), "trades": len(trades),
         "avg_return_pct": _avg([p["total_return_pct"] for p in per]),      # 종목 같은 비중 평균
         "avg_buy_hold_pct": _avg([p["buy_hold_pct"] for p in per]),
+        "avg_buy_hold_mdd_pct": _avg([p.get("buy_hold_mdd_pct") for p in per]),
+        "avg_in_market_pct": _avg([p.get("in_market_pct") for p in per]),
         "avg_cagr_pct": _avg([p["cagr_pct"] for p in per]),
         "avg_mdd_pct": _avg([p["mdd_pct"] for p in per]),
         "avg_sharpe": _avg([p["sharpe"] for p in per]),
@@ -134,9 +160,9 @@ def choose(prepped: list[dict], strategy: dict, span: tuple[str, str], costs: di
     return best or {"stop_pct": strategy["stop_pct"], "target_pct": strategy["target_pct"], "score": None, "trades": 0}
 
 
-def validate(strategy: dict, series: list[dict], costs: dict, end: str | None = None) -> dict:
-    """한 전략 전체 검증. costs: fee_pct, sell_tax_pct, slip_pct."""
-    prepped = prepare(strategy, series)
+def validate(strategy: dict, series: list[dict], costs: dict, end: str | None = None, allow=None) -> dict:
+    """한 전략 전체 검증. costs: fee_pct, sell_tax_pct, slip_pct. allow: 시장 국면 필터 (regime_allow)."""
+    prepped = prepare(strategy, series, allow)
     if not prepped:
         raise ValueError("검증할 종목 데이터가 없어요.")
     end = end or max(s["dates"][-1] for s in prepped)
@@ -241,3 +267,107 @@ NOTES = [
     "같은 날 손절가와 목표가를 모두 지나면 손절로 봤어요 (보수적). 체결은 그 가격에 된다고 가정했어요.",
     "후보 2개 × 주변값 조합을 시험했으므로 우연히 좋아 보일 가능성이 남아 있어요. 1단계 모의 기록(3개월·30건)으로 다시 확인해야 해요.",
 ]
+
+
+# ---------- 후보 B vs 그냥 보유, 시장 국면 필터 비교 (2026-11-30 사용자 요청) ----------
+REGIME_N = 200
+REGIME_VARIANTS = [
+    {"key": "B", "label": "필터 없음", "mode": None},
+    {"key": "B-up", "label": f"코스피 {REGIME_N}일선 위에서만 진입", "mode": "up"},
+    {"key": "B-down", "label": f"코스피 {REGIME_N}일선 아래에서만 진입", "mode": "down"},
+]
+
+
+def index_buy_hold(index_bars: list[dict], span: tuple[str, str], costs: dict) -> dict:
+    dates = [b["date"] for b in index_bars]
+    i0, i1 = bisect_left(dates, span[0]), bisect_left(dates, span[1])
+    if i1 - i0 < 2:
+        return {}
+    m = bt.metrics(bt.buy_and_hold(index_bars, i0, i1, **costs))
+    return {"total_return_pct": m.get("total_return_pct"), "mdd_pct": m.get("mdd_pct")}
+
+
+def compare_regimes(series: list[dict], index_bars: list[dict], costs: dict, end: str | None = None) -> dict:
+    """후보 B를 국면 필터 3가지로 같은 walk-forward·OOS 방식으로 검증하고, 같은 기간 그냥 보유·지수 보유와 비교한다.
+    OOS는 비교에만 쓰고 고르는 데는 WF 합산만 쓴다 (validate·decide 와 같은 원칙)."""
+    base = next(s for s in STRATEGIES if s["key"] == "B")
+    end = end or max(s["bars"][-1]["date"] for s in series if s["bars"])
+    rows = []
+    for v in REGIME_VARIANTS:
+        allow = regime_allow(index_bars, REGIME_N, v["mode"]) if v["mode"] else None
+        r = validate({**base, "key": v["key"], "label": v["label"]}, series, costs, end=end, allow=allow)
+        parts = [f["result"] for f in r["folds"]]
+        r["summary"] = {
+            "wf_total_pct": r["wf_total_pct"], "wf_trades": r["wf_trades"],
+            "oos_pct": r["oos"]["result"]["avg_return_pct"], "oos_trades": r["oos"]["result"]["trades"],
+            "wf_buy_hold_pct": _compound([p.get("avg_buy_hold_pct") for p in parts]),
+            "oos_buy_hold_pct": r["oos"]["result"].get("avg_buy_hold_pct"),
+            "in_market_pct": _avg([p.get("avg_in_market_pct") for p in parts + [r["oos"]["result"]]]),
+            "mdd_pct": _avg([p.get("avg_mdd_pct") for p in parts + [r["oos"]["result"]]]),
+            "buy_hold_mdd_pct": _avg([p.get("avg_buy_hold_mdd_pct") for p in parts + [r["oos"]["result"]]]),
+            "sharpe": _avg([p.get("avg_sharpe") for p in parts + [r["oos"]["result"]]]),
+        }
+        rows.append(r)
+    spans = [f["test"] for f in rows[0]["folds"]] + [rows[0]["oos"]["test"]]
+    idx = [index_buy_hold(index_bars, sp, costs) for sp in spans]
+    index = {"per_span": [{"span": sp, **x} for sp, x in zip(spans, idx)],
+             "wf_total_pct": _compound([x.get("total_return_pct") for x in idx[:-1]]),
+             "oos_pct": idx[-1].get("total_return_pct")}
+    ok = sorted([r for r in rows if r["passed"]], key=lambda r: -r["wf_total_pct"])
+    best = ok[0] if ok else None
+    if best is None:
+        title = "세 가지 모두 0단계 게이트를 통과하지 못했어요 — 기본값은 '매매 안 함'"
+    elif best["key"] == "B":
+        title = "필터를 넣어도 나아지지 않았어요 — 지금 B(필터 없음)를 유지"
+    else:
+        title = f"{best['label']} 필터가 walk-forward 합산이 가장 높아요 (OOS는 확인용)"
+    return {"variants": rows, "index": index, "selected": best["key"] if best else None, "title": title}
+
+
+def _compound(xs):
+    xs = [x for x in xs if x is not None]
+    if not xs:
+        return None
+    t = 1.0
+    for x in xs:
+        t *= 1 + x / 100
+    return (t - 1) * 100
+
+
+def regime_markdown(report: dict) -> str:
+    meta, cmp_ = report["meta"], report["compare"]
+    L = [f"# 후보 B vs 그냥 보유 · 시장 국면 필터 비교 ({meta['created_at']})", "", f"**결론: {cmp_['title']}**", "",
+         "## 요약 (walk-forward 5회 합산 · OOS 2년)", "",
+         "| 변형 | 게이트 | WF 합산 | WF 거래 | OOS | OOS 거래 | 종목 그냥 보유 WF / OOS | 시장 노출 | 평균 MDD (보유 MDD) | 평균 Sharpe |",
+         "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in cmp_["variants"]:
+        s = r["summary"]
+        L.append(f"| {r['key']} {r['label']} | {'통과' if r['passed'] else '미달'} | {_f(s['wf_total_pct'])} | {s['wf_trades']} | "
+                 f"{_f(s['oos_pct'])} | {s['oos_trades']} | {_f(s['wf_buy_hold_pct'])} / {_f(s['oos_buy_hold_pct'])} | "
+                 f"{_f(s['in_market_pct'], '{:.0f}%')} | {_f(s['mdd_pct'])} ({_f(s['buy_hold_mdd_pct'])}) | "
+                 f"{_f(s['sharpe'], '{:.2f}')} |")
+    ix = cmp_["index"]
+    L += ["", f"같은 기간 코스피 보유: WF 합산 {_f(ix['wf_total_pct'])}, OOS {_f(ix['oos_pct'])} (지수, 비용 반영).", "",
+          "## 구간별", "", "| 구간 | 기간 | " + " | ".join(r["key"] for r in cmp_["variants"]) + " | 종목 보유 | 코스피 |",
+          "|---|---|" + "---|" * (len(cmp_["variants"]) + 2)]
+    v0 = cmp_["variants"][0]
+    for i, f in enumerate(v0["folds"] + [v0["oos"]]):
+        name = "OOS" if i == len(v0["folds"]) else f"WF {i + 1}"
+        cells = []
+        for r in cmp_["variants"]:
+            x = (r["folds"] + [r["oos"]])[i]["result"]
+            cells.append(f"{_f(x['avg_return_pct'])} ({x['trades']}건)")
+        L.append(f"| {name} | {f['test'][0]}~{f['test'][1]} | " + " | ".join(cells)
+                 + f" | {_f(f['result']['avg_buy_hold_pct'])} | {_f(ix['per_span'][i].get('total_return_pct'))} |")
+    L += ["", "## 읽는 법", "",
+          "- 시장 노출: 기간 중 주식을 들고 있던 날 비율 (종목 평균). 노출이 낮으면 수익이 보유보다 작아도 위험(MDD)이 작을 수 있어요.",
+          f"- 국면 필터: 신호가 난 날 코스피 종가가 {REGIME_N}일 이동평균 위/아래인지로 거르고, 다음 날 시가에 진입해요 (룩어헤드 없음).",
+          "- 고르는 기준은 게이트 통과 + WF 합산이고, OOS는 확인용이에요. 변형 3개를 시험했으니 우연히 좋아 보일 가능성이 있어요.",
+          "- 지금 자동매매에 등록된 묶음은 바뀌지 않아요. 필터 변형을 쓰려면 등록 기능을 따로 추가해야 해요.", "",
+          "## 데이터와 비용", "",
+          f"- 종목: {meta['universe']} ({meta['stocks']}개, 실패 {meta['failed']}) · 지수: {meta['index_source']}",
+          f"- 기간: {meta['data_start']} ~ {meta['data_end']} · 시세 출처: {meta['source']}",
+          f"- 비용: 수수료 {meta['costs']['fee_pct']}%, 매도세 {meta['costs']['sell_tax_pct']}%, 슬리피지 {meta['costs']['slip_pct']}% ({meta['costs_source']})",
+          "", "## 한계", *[f"- {n}" for n in NOTES], "",
+          "과거 성과이며 미래를 보장하지 않음. 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있음."]
+    return "\n".join(L) + "\n"

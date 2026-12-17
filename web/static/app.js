@@ -460,6 +460,9 @@ const TABS = {
         <button id="au-run" class="secondary small-btn">지금 한 번 확인</button>
         <p id="au-msg" class="error small" role="alert"></p></div>
       <div class="card"><h2>실계좌 전 검증 게이트 (12절)</h2><div id="au-gate"></div></div>
+      <div class="card"><h2>주간 성과 <span class="muted small">모의 vs 백테스트</span></h2><div id="au-weekly"></div>
+        <div class="rule-actions"><button id="au-weekly-save" class="secondary small-btn">리포트 파일로 저장</button></div>
+        <p id="au-weekly-msg" class="muted small"></p></div>
       <div class="card"><h2>보유 중 (자동)</h2><div id="au-open"></div></div>
       <div class="card"><h2>검증된 전략 묶음</h2>
         <p class="muted small">PC에서 <code>scripts/validate_swing.py</code> 로 만든 최신 검증 리포트에서 0단계 게이트를 통과한 후보를,
@@ -505,7 +508,13 @@ const TABS = {
       const load = async () => {
         try { renderAuto(await api("/api/auto")); }
         catch (err) { $("#au-msg").textContent = err.message; }
+        try { $("#au-weekly").innerHTML = renderWeekly(await api("/api/auto/weekly")); }
+        catch (err) { $("#au-weekly").textContent = err.message; }
       };
+      $("#au-weekly-save").addEventListener("click", async () => {
+        try { const r = await api("/api/auto/weekly/save", { method: "POST" }); $("#au-weekly-msg").textContent = `${r.file} 에 저장했어요.`; }
+        catch (err) { $("#au-weekly-msg").textContent = err.message; }
+      });
       $("#au-toggle").addEventListener("click", async () => {
         const on = $("#au-toggle").dataset.on !== "1";
         $("#au-msg").textContent = "";
@@ -1211,6 +1220,20 @@ function renderRequests(d) {
 
 // ---- 자동매매 (모의) 표시 ----
 const AUTO_ACT = { buy: "모의 매수", sell: "모의 매도", blocked: "차단", skip: "건너뜀", skip_entry: "진입 안 함", downgraded: "자동 중지" };
+function renderWeekly(w) {
+  const pct = (v, f = 2) => (v == null ? "-" : `${v > 0 ? "+" : ""}${v.toFixed(f)}%`);
+  const lv = { ok: "on", gap: "warnpill", wait: "offpill", unknown: "offpill" };
+  const rows = w.rows.map((r) => {
+    const c = r.cumulative, e = r.expected || {};
+    return `<div class="rule"><div class="rule-top"><b>${esc(r.name)}</b><span class="pill ${lv[r.verdict.level] || ""}">${esc({ ok: "정상 범위", gap: "큰 괴리", wait: "판단 보류", unknown: "확인 불가" }[r.verdict.level])}</span></div>
+      <div class="small">이번 주 ${r.week.trades}건 ${r.week.pnl_krw ? `(${Math.round(r.week.pnl_krw).toLocaleString("ko-KR")}원)` : ""} · 누적 ${c.trades}건 · 보유 ${r.open}건</div>
+      <div class="muted small">거래당 평균 모의 ${pct(c.avg_trade_pct)} vs 백테스트 ${pct(e.avg_trade_pct)} · 승률 ${pct(c.win_rate_pct, 1).replace("+", "")} vs ${pct(e.win_rate_pct, 1).replace("+", "")}${r.pace ? ` · 속도 ${r.pace.actual}건 / 기대 약 ${r.pace.expected.toFixed(1)}건` : ""}</div>
+      <div class="muted small">${esc(r.verdict.text)}</div></div>`;
+  }).join("");
+  return `<p class="small">${esc(w.week)} (${esc(w.from)}~${esc(w.to)}) · 이번 주 청산 ${w.total_week.trades}건</p>${rows || `<p class="muted small">전략이 없어요.</p>`}
+    <p class="muted small">${esc(w.criteria.note)} ${esc(w.note)}</p>`;
+}
+
 function renderAuto(d) {
   const s = d.settings, on = s.enabled;
   $("#au-pill").textContent = on ? "켜짐" : "꺼짐";

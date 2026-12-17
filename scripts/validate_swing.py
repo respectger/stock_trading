@@ -35,14 +35,12 @@ def costs() -> tuple[dict, str]:
     return dict(ASSUMED), "앱 설정에 비용이 없어 보수적 가정값 사용 [확인 필요]"
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--top", type=int, default=100)
-    args = ap.parse_args()
+def load_series(top: int) -> tuple[list[dict], list[dict], dict, PublicProvider, int]:
+    """시가총액 상위 top 종목의 일봉 (검증 기간 + 준비 기간). → (받은 것, 실패, 종목 목록, provider, 일수)"""
     provider = PublicProvider(Store(ROOT / "data" / "cache"))
     uni = provider.universe("KR")
     rows = [r for r in uni["rows"] if r.get("marcap") and "관리" not in (r.get("dept") or "")]
-    rows = sorted(rows, key=lambda r: -r["marcap"])[:args.top]
+    rows = sorted(rows, key=lambda r: -r["marcap"])[:top]
     today = datetime.now(KST).date()
     need = date.fromisoformat(wf.windows(today.isoformat())["data_start_needed"])
     days = (today - need).days + WARMUP_DAYS
@@ -60,8 +58,15 @@ def main() -> int:
 
     with ThreadPoolExecutor(4) as ex:
         got = list(ex.map(fetch, rows))
-    series = [g for g in got if g.get("bars")]
-    failed = [g for g in got if not g.get("bars")]
+    return [g for g in got if g.get("bars")], [g for g in got if not g.get("bars")], uni, provider, days
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--top", type=int, default=100)
+    args = ap.parse_args()
+    today = datetime.now(KST).date()
+    series, failed, uni, _, _ = load_series(args.top)
     if not series:
         print("[실패] 시세를 하나도 받지 못했어요.")
         return 1

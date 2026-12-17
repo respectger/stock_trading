@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,7 @@ from domains.stock import risk
 from domains.stock import backtest as bt
 from domains.stock import brief as brief_mod
 from domains.stock import journal as jr
+from domains.stock import autoreport as ar
 from domains.stock import finder
 from domains.stock import walkforward as wf
 from domains.stock import disclosures as disc_mod
@@ -608,7 +610,7 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         if snap["equity_krw"] is None:
             raise HTTPException(400, f"현재가를 못 가져온 보유 종목이 있어 계산할 수 없어요: {', '.join(snap['unpriced'])}")
         row = next((r for r in snap["rows"] if (r["ticker"], r["market"]) == (ticker, market)), None)
-        today = datetime.now(mk.KST).date().isoformat()
+        today = now_fn().astimezone(mk.KST).date().isoformat()
         my_sector = sectors.name(ticker, market)
         sec_krw, unknown = 0.0, 0
         if my_sector:
@@ -623,7 +625,8 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
             position_krw=row["mv_krw"] if row else 0.0, holdings=len(snap["rows"]), holds_this=row is not None,
             realized_today_krw=sum(v for at, v in led["realized_events"] if at[:10] == today),
             realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]),
-            sector=my_sector, sector_krw=sec_krw, sector_unknown=unknown)
+            sector=my_sector, sector_krw=sec_krw, sector_unknown=unknown,
+            **start_equities(today, fx_rate))
         if market == "KR":
             buy_c, sell_c = st["fee_pct_kr"], st["fee_pct_kr"] + st["tax_pct_kr_sell"]
         else:
@@ -1168,6 +1171,15 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                         else "이번 주 완료 거래가 없어요. 보유 중인 거래 메모를 확인해 보세요.")
                 if brief_push_on() and push.subs():
                     push.send_async("주간 복기", body, "/#journal")
+                try:  # 자동매매 주간 성과(모의 vs 백테스트) 저장, 큰 괴리면 알림
+                    rep = app.state.auto_weekly_report(wk)
+                    if rep["rows"]:
+                        app.state.save_auto_weekly(rep)
+                        if rep["gaps"] and push.subs():
+                            push.send_async("자동매매 성과 경고", "백테스트보다 크게 나쁜 전략: " + ", ".join(rep["gaps"]),
+                                            "/#auto")
+                except Exception:
+                    pass
 
     app.state.scheduled_briefs = scheduled_briefs
 
@@ -1257,16 +1269,37 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
                 "note": "읽기 전용이에요. 모의 계좌·모의 주문과는 따로이며, 이 화면에서 주문은 나가지 않아요."}
 
     # ---- 모의 자동매매 (CLAUDE.md v0.4 12절 1단계) ----
+    def close_before(ticker: str, market: str, cutoff: str) -> float | None:
+        done = [b for b in prices.bars(ticker, market) if b["date"] < cutoff and b.get("close")]
+        return done[-1]["close"] if done else None
+
+    def start_equities(today: str, fx_rate: float | None) -> dict:
+        """오늘·이번 달 시작 평가 총액 (손실 한도에 평가손실을 넣기 위함). 모르면 None."""
+        st, orders = book.settings(), book.orders()
+        out = {}
+        for key, cutoff in (("day_start_equity_krw", today), ("month_start_equity_krw", today[:8] + "01")):
+            try:
+                out[key] = mock.start_equity(orders, st["mock_capital_krw"], cutoff, close_before, fx_rate)
+            except Exception:
+                out[key] = None
+        return out
+
     def account_state() -> dict:
         st = book.settings()
         led = mock.ledger(book.orders(), st["mock_capital_krw"])
         keys = set(led["positions"])
         need_fx = any(m == "US" for _, m in keys)
-        snap = mock.snapshot(led, marks_for(keys), fx_now()["rate"] if need_fx else 1.0)
+        fx_rate = fx_now()["rate"] if need_fx else 1.0
+        snap = mock.snapshot(led, marks_for(keys), fx_rate)
         today = now_fn().astimezone(mk.KST).date().isoformat()
-        day = sum(v for at, v in led["realized_events"] if at[:10] == today)
-        month = sum(v for at, v in led["realized_events"] if at[:7] == today[:7])
-        return {"equity_krw": snap["equity_krw"], "day_loss_krw": -min(0.0, day), "month_loss_krw": -min(0.0, month)}
+        acc = risk.Account(equity_krw=snap["equity_krw"], cash_krw=snap["cash_krw"], position_krw=0.0, holdings=0,
+                           holds_this=False,
+                           realized_today_krw=sum(v for at, v in led["realized_events"] if at[:10] == today),
+                           realized_month_krw=sum(v for at, v in led["realized_events"] if at[:7] == today[:7]),
+                           **start_equities(today, fx_rate))
+        ls = risk.losses(acc)
+        return {"equity_krw": snap["equity_krw"], "day_loss_krw": ls["day"]["loss_krw"],
+                "month_loss_krw": ls["month"]["loss_krw"], "loss_basis": ls["month"]["basis"]}
 
     def auto_build(ticker: str, market: str, side: str, qty: int, price: float, q: dict) -> dict:
         fx = {"rate": 1.0} if market == "KR" else fx_now()
@@ -1373,6 +1406,53 @@ def register(app: FastAPI, provider=None, cache_dir=None, journal_dir=None, back
         except OrderBlocked as exc:
             raise HTTPException(400, str(exc))
         return strat
+
+    # ---- 주간 성과: 모의 vs 백테스트 ----
+    auto_reports = (Path(reports_dir).parent if reports_dir else ROOT / "reports") / "auto"
+
+    def auto_expectations(strategies: list[dict]) -> dict:
+        out, cache = {}, {}
+        for st in strategies:
+            bt = st.get("backtest") or {}
+            try:
+                if st.get("kind") == "basket":
+                    name = bt.get("report")
+                    if name not in cache:
+                        f = strategy_dir / (name or "")
+                        cache[name] = json.loads(f.read_text(encoding="utf-8")) if name and f.exists() else None
+                    rep = cache[name]
+                    check = next((r for r in (rep or {}).get("results", []) if r["key"] == st.get("preset")), None)
+                    out[st["id"]] = ar.expect_basket(check, name)
+                else:
+                    out[st["id"]] = ar.expect_single(reports.read(bt["report_id"], None) if bt.get("report_id") else None)
+            except Exception:
+                out[st["id"]] = None
+        return out
+
+    def auto_weekly_report(week: str | None = None) -> dict:
+        now = now_fn().astimezone(mk.KST)
+        week = week or jr.week_key(now.isoformat())
+        if not re.fullmatch(r"\d{4}-W\d{2}", week):
+            raise HTTPException(400, "주는 2026-W48 처럼 적어요.")
+        strategies = auto.settings()["strategies"]
+        return ar.weekly(auto.positions(), strategies, auto_expectations(strategies), week, now.date())
+
+    def save_auto_weekly(rep: dict) -> str:
+        auto_reports.mkdir(parents=True, exist_ok=True)
+        path = auto_reports / f"weekly_{rep['week']}.md"
+        path.write_text(ar.markdown(rep, now_fn().astimezone(mk.KST).isoformat(timespec="minutes")), encoding="utf-8")
+        return f"reports/auto/{path.name}"
+
+    @router.get("/auto/weekly")
+    def auto_weekly(week: str | None = None):
+        return auto_weekly_report(week)
+
+    @router.post("/auto/weekly/save")
+    def auto_weekly_save(week: str | None = None):
+        rep = auto_weekly_report(week)
+        return {"week": rep["week"], "file": save_auto_weekly(rep), "gaps": rep["gaps"]}
+
+    app.state.auto_weekly_report, app.state.save_auto_weekly = auto_weekly_report, save_auto_weekly
 
     @router.patch("/auto/strategies/{sid}")
     def auto_toggle(sid: str, body: AutoTogglePatch):

@@ -4,6 +4,8 @@
 - 1회 매매 최대 손실(계좌의 1%)로 수량을 역산하고
 - R:R(최소 1.5), 종목 비중(10%), 보유 종목 수(8), 현금 최소(20%),
   일일(2%)·월간(6%) 손실 한도를 점검한다.
+손실 한도는 실현 손실과 평가손실을 함께 본다: 그날(그달) 시작 평가 총액 대비 지금 평가 총액이 줄어든 만큼과
+실현 손실 중 큰 값 (2026-11-30 사용자 결정). 시작 평가액을 모르면 실현 손실만 본다.
 섹터 비중(30%)은 섹터를 아는 종목만 계산한다 (sector.py: KRX 업종·S&P 500 GICS·사용자 지정).
 모르면 '확인 불가'로 표시하고 추정하지 않는다.
 매수(롱)만 다룬다. 공매도·레버리지는 다루지 않는다.
@@ -37,6 +39,23 @@ class Account:
     sector: str | None = None    # 이 종목 섹터 (모르면 None → 섹터 한도 '확인 불가')
     sector_krw: float = 0.0      # 같은 섹터 보유 평가액 (이 종목 포함)
     sector_unknown: int = 0      # 섹터를 모르는 보유 종목 수 (같은 섹터일 수 있어 경고)
+    day_start_equity_krw: float | None = None    # 오늘 시작(전일 종가 기준) 평가 총액
+    month_start_equity_krw: float | None = None  # 이번 달 시작(전월 말 종가 기준) 평가 총액
+
+
+def losses(acc: "Account") -> dict:
+    """일일·월간 손실(양수 = 손실)과 한도 기준 금액. 실현 손실과 평가 총액 감소분 중 큰 값."""
+    eq = acc.equity_krw or 0.0
+    out = {}
+    for key, realized, start, pct in (("day", acc.realized_today_krw, acc.day_start_equity_krw, "daily_loss_pct"),
+                                      ("month", acc.realized_month_krw, acc.month_start_equity_krw, "monthly_loss_pct")):
+        real = -min(0.0, realized)
+        drop = max(0.0, start - eq) if start else 0.0
+        base = start or eq
+        out[key] = {"loss_krw": max(real, drop), "realized_loss_krw": real, "equity_drop_krw": drop,
+                    "start_equity_krw": start, "limit_krw": base * LIMITS[pct] / 100,
+                    "basis": "실현+평가" if start else "실현만 (시작 평가액 확인 불가)"}
+    return out
 
 
 def size(acc: Account, entry: float, stop: float, target: float, fx: float = 1.0,
@@ -88,12 +107,12 @@ def size(acc: Account, entry: float, stop: float, target: float, fx: float = 1.0
         blocked.append(f"보유 종목이 이미 {acc.holdings}개라 새 종목을 더할 수 없어요 (한도 8개).")
     if rr < LIMITS["min_rr"]:
         blocked.append(f"손익비(R:R) {rr:.2f}로 최소 1.5보다 낮아요 → 신호 폐기.")
-    day_loss = -min(0.0, acc.realized_today_krw)
-    month_loss = -min(0.0, acc.realized_month_krw)
-    if day_loss >= eq * LIMITS["daily_loss_pct"] / 100:
-        blocked.append(f"오늘 실현 손실 {day_loss:,.0f}원이 일일 한도 2%에 도달 → 당일 신규 매수 중단.")
-    if month_loss >= eq * LIMITS["monthly_loss_pct"] / 100:
-        blocked.append(f"이번 달 실현 손실 {month_loss:,.0f}원이 월간 한도 6%에 도달 → 전략 점검 모드.")
+    ls = losses(acc)
+    day_loss, month_loss = ls["day"]["loss_krw"], ls["month"]["loss_krw"]
+    if day_loss >= ls["day"]["limit_krw"]:
+        blocked.append(f"오늘 손실 {day_loss:,.0f}원({ls['day']['basis']})이 일일 한도 2%에 도달 → 당일 신규 매수 중단.")
+    if month_loss >= ls["month"]["limit_krw"]:
+        blocked.append(f"이번 달 손실 {month_loss:,.0f}원({ls['month']['basis']})이 월간 한도 6%에 도달 → 전략 점검 모드.")
 
     qty = 0 if blocked else min(c["max_qty"] for c in checks)
     binding = None if blocked or not checks else min(checks, key=lambda c: c["max_qty"])["name"]
@@ -112,6 +131,7 @@ def size(acc: Account, entry: float, stop: float, target: float, fx: float = 1.0
         "checks": checks,
         "daily_loss_krw": day_loss,
         "monthly_loss_krw": month_loss,
+        "loss_detail": ls,
         "sector": sector_text,
         "note": "과거·현재 데이터 기반 계산이며 손익을 보장하지 않음. 금융 자문이 아니며 최종 판단과 책임은 사용자에게 있음.",
     }

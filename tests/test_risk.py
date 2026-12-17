@@ -116,3 +116,30 @@ def test_api_size_and_preview(c):
     rec = c.post("/api/orders", json={"ticker": "005930", "market": "KR", "side": "buy", "qty": 20,
                                       "stop": 48_000, "target": 55_000}).json()
     assert rec["stop"] == 48_000 and rec["target"] == 55_000
+
+
+def test_unrealized_drop_counts_toward_loss_limits():
+    """평가손실 포함 (2026-11-30): 시작 평가액 대비 줄어든 만큼과 실현 손실 중 큰 값."""
+    # 실현 손실 0이지만 오늘 시작 10,000,000 → 지금 9,790,000 (-2.1%) → 일일 한도
+    a = acc(equity_krw=9_790_000, cash_krw=9_790_000, day_start_equity_krw=10_000_000)
+    r = risk.size(a, entry=100, stop=90, target=130)
+    assert not r["ok"] and "일일" in r["blocked"][0] and "실현+평가" in r["blocked"][0]
+    assert r["loss_detail"]["day"]["equity_drop_krw"] == 210_000
+    # 이번 달 시작 대비 -6% → 월간 한도
+    a = acc(equity_krw=9_400_000, cash_krw=9_400_000, month_start_equity_krw=10_000_000)
+    assert any("월간" in b for b in risk.size(a, entry=100, stop=90, target=130)["blocked"])
+    # 오르면 손실 아님, 시작 평가액을 모르면 실현 손실만
+    a = acc(day_start_equity_krw=9_000_000)
+    assert risk.size(a, entry=100, stop=90, target=130)["ok"]
+    assert risk.losses(acc())["day"]["basis"].startswith("실현만")
+
+
+def test_start_equity_uses_prior_close():
+    from domains.stock import mock
+    orders = [{"ticker": "A", "market": "KR", "name": "A", "side": "buy", "qty": 10, "price": 100.0, "fx": 1.0,
+               "cost_local": 0.0, "at": "2026-11-27T09:10:00+09:00"},
+              {"ticker": "B", "market": "KR", "name": "B", "side": "buy", "qty": 5, "price": 100.0, "fx": 1.0,
+               "cost_local": 0.0, "at": "2026-11-30T09:10:00+09:00"}]          # 오늘 산 B는 시작 평가에 없음
+    eq = mock.start_equity(orders, 10_000, "2026-11-30", lambda t, m, c: 90.0, 1.0)
+    assert eq == 10_000 - 1_000 + 900
+    assert mock.start_equity(orders, 10_000, "2026-11-30", lambda t, m, c: None, 1.0) is None
